@@ -571,26 +571,26 @@ matchSinglePattern 函数采用双路径匹配策略：先尝试 glob 匹配，�
 
 ```mermaid
 flowchart TD
-    A["matchSinglePattern<br/>(pattern, target)"] --> B{pattern 含有<br/>* ? [ ?}
-    B -->|是| C["path.Match(pattern, target)<br/>Glob 匹配"]
-    B -->|否| D["跳过 Glob<br/>直接进入正则"]
+    A["matchSinglePattern 入口"] --> B{"pattern 含 glob 通配符"}
+    B -->|是| C["path.Match 执行 Glob 匹配"]
+    B -->|否| D["跳过 Glob\n直接进入正则"]
 
-    C --> E{匹配成功?}
-    E -->|是| F["return true ✓"]
-    E -->|否| G["进入正则匹配<br/>作为回退"]
+    C --> E{"Glob 匹配成功?"}
+    E -->|是| F["return true"]
+    E -->|否| G["进入正则匹配\n作为回退"]
 
     D --> G
-    G --> H["compiledPatterns<br/>正则缓存查找"]
-    H --> I{缓存命中?}
-    I -->|是| J["使用缓存的 regexp.Regexp"]
-    I -->|否| K["regexp.Compile(pattern)<br/>编译正则"]
-    K --> L["存入 compiledPatterns<br/>sync.RWMutex 保护"]
+    G --> H["compiledPatterns\n正则缓存查找"]
+    H --> I{"缓存命中?"}
+    I -->|是| J["使用缓存的 regexp"]
+    I -->|否| K["regexp.Compile\n编译新正则"]
+    K --> L["存入 compiledPatterns\nsync.RWMutex 保护"]
     L --> J
 
-    J --> M["re.MatchString(target)"]
-    M --> N{匹配成功?}
-    N -->|是| O["return true ✓"]
-    N -->|否| P["return false ✗"]
+    J --> M["re.MatchString 执行匹配"]
+    M --> N{"匹配成功?"}
+    N -->|是| O["return true"]
+    N -->|否| P["return false"]
 
     style C fill:#3498db,color:#fff
     style K fill:#e67e22,color:#fff
@@ -686,30 +686,27 @@ logic = "and"    # 或 "or"
 
 ```mermaid
 flowchart TD
-    A["matchCompoundRule<br/>(rule, files, title, author)"] --> B{len(rule.Conditions) > 0?}
-    B -->|否| C{rule.Pattern != ""?}
-    C -->|是| D["MatchRule(单模式)"] --> E["返回结果"]
+    A["matchCompoundRule 入口"] --> B{"有条件列表?"}
+    B -->|否| C{"有单一 pattern?"}
+    C -->|是| D["MatchRule 单模式匹配"]
+    D --> E["返回结果"]
 
-    B -->|是| F["初始化结果数组<br/>results = []bool"]
+    B -->|是| F["初始化结果数组\nresults 空数组"]
     F --> G["遍历每个 Condition"]
 
-    G --> H["MatchRule(cond.Pattern)<br/>匹配当前条件"]
-    H --> I["存储结果到 results[i]"]
-    I --> J{还有条件?}
+    G --> H["MatchRule 匹配当前条件"]
+    H --> I["存储匹配结果"]
+    I --> J{"还有条件?"}
     J -->|是| G
     J -->|否| K["检查 Logic 字段"]
 
-    K --> L{logic == "or"?}
-    L -->|是| M[结果数组]
-    L -->|否| N[默认为 and]
-
-    M --> O{任一为 true?}
-    O -->|是| P["return true ✓"]
-    O -->|否| Q["return false ✗"]
-
-    N --> R{全部为 true?}
-    R -->|是| P
-    R -->|否| Q
+    K --> L{"logic 为 or?"}
+    L -->|是| M{"任一条件为 true?"}
+    L -->|否| N{"全部条件为 true?"}
+    M -->|是| P["return true"]
+    M -->|否| Q["return false"]
+    N -->|是| P
+    N -->|否| Q
 
     style P fill:#2ecc71,color:#fff
     style Q fill:#e74c3c,color:#fff

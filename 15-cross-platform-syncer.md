@@ -77,36 +77,39 @@ func (w *syncRecordWriter) WriteSyncRecord(recordID string, data []byte) error {
 
 ```mermaid
 flowchart TD
-    A[PR merged event] --> B{group.Mode == "multi"?}
-    B -->|否| C[return nil<br/>跳过同步]
-    B -->|是| D[getOrCreateLock<br/>加互斥锁]
+    A["PR merged event"] --> B{"group.Mode == multi?"}
+    B -->|否| C["return nil\n跳过同步"]
+    B -->|是| D["getOrCreateLock\n加互斥锁"]
 
-    D --> E[prepareRepoDir]
-    E --> F{RepoClonePath 设置?}
-    F -->|是| G[使用持久化裸仓库路径]
-    F -->|否| H[创建临时目录]
+    D --> E["prepareRepoDir"]
+    E --> F{"RepoClonePath 设置?"}
+    F -->|是| G["使用持久化裸仓库路径"]
+    F -->|否| H["创建临时目录"]
     
-    G --> I[openOrClone]
+    G --> I["openOrClone"]
     H --> I
-    I --> J[克隆或打开仓库]
+    I --> J["克隆或打开仓库"]
 
-    J --> K[FetchRemote origin]
-    K --> L[preSyncConflictCheck<br/>dabao1955 检查]
+    J --> K["FetchRemote origin"]
+    K --> L["preSyncConflictCheck\ndabao1955 检查"]
 
-    L --> M[syncDefaultBranch<br/>Cherry-Pick + Push]
-    M --> N{branch_sync 配置?}
-    N -->|是| O[syncAllBranches]
-    N -->|否| P[...]
+    L --> M["syncDefaultBranch\nCherry-Pick + Push"]
+    
+    M --> N{"branch_sync == all?"}
+    N -->|是| O["syncAllBranches\n枚举所有分支推送"]
+    N -->|否| Q
+    
+    O --> Q{"sync_tags == true?"}
+    Q -->|是| R["syncAllTags\n枚举所有标签推送"]
+    Q -->|否| S
+    
+    R --> S{"sync_pr_state == true?"}
+    S -->|是| T["syncPRState\n合并或关闭目标 PR"]
+    S -->|否| U
 
-    O --> Q{sync_tags 配置?}
-    Q -->|是| R[syncAllTags]
-
-    R --> S{sync_pr_state 配置?}
-    S -->|是| T[syncPRState<br/>合并/关闭目标 PR]
-
-    T --> U[Publish EventSyncCompleted]
-    U --> V[记录同步记录]
-    V --> W[解锁, 返回 nil]
+    T --> U["Publish EventSyncCompleted"]
+    U --> V["记录同步记录"]
+    V --> W["解锁, 返回 nil"]
 
     style A fill:#3498db,color:#fff
     style M fill:#e74c3c,color:#fff
@@ -210,30 +213,31 @@ Cherry-Pick 是跨平台同步的核心操作。系统使用**两阶段策略**�
 
 ```mermaid
 flowchart TD
-    A[cherryPickWithRetry] --> B[attempt=0]
+    A["cherryPickWithRetry"] --> B["attempt = 0"]
 
-    B --> C{attempt < 3?}
-    C -->|否| D[所有重试耗尽<br/>进入第 2 阶段]
+    B --> C{"attempt < 3?"}
+    C -->|否| D["所有重试耗尽\n进入第 2 阶段"]
 
-    C -->|是| E{attempt > 0?}
-    E -->|是| F[指数退避 delay=2s*(2^attempt-1)]
-    F --> G[FetchRemote 源平台]
-    G --> H[...]
-    E -->|否| H
+    C -->|是| E{"attempt > 0?"}
+    E -->|是| F["指数退避\n2s * 2^(attempt-1)"]
+    F --> G["FetchRemote 源平台"]
+    G --> MERGE["合并点"]
+    E -->|否| MERGE
 
-    H --> I[gitutil.CherryPick<br/>标准 Cherry-Pick]
-    I --> J{成功?}
-    J -->|是| K[return nil ✓]
-    J -->|否| L{isConflictError?}
-    L -->|是| M[attempt++, 继续下一轮]
-    L -->|否| N[返回非冲突错误<br/>×]
+    MERGE --> I["gitutil.CherryPick\n标准 Cherry-Pick"]
+    I --> J{"成功?"}
+    J -->|是| K["return nil"]
+    J -->|否| L{"isConflictError?"}
+    L -->|是| M["attempt += 1\n继续下一轮"]
+    M --> C
+    L -->|否| N["返回非冲突错误"]
 
-    D --> O[第 2 阶段: Merge-Diff 回退]
-    O --> P[checkoutBranchForRetry<br/>Fetch + Checkout]
-    P --> Q[gitutil.CherryPickMergeDiff<br/>仅应用 parent1→merge 差异]
-    Q --> R{成功?}
-    R -->|是| S[return nil ✓]
-    R -->|否| T[返回最终错误 ×]
+    D --> O["第 2 阶段: Merge-Diff 回退"]
+    O --> P["checkoutBranchForRetry\nFetch + Checkout"]
+    P --> Q["gitutil.CherryPickMergeDiff\n仅应用 parent1→merge 差异"]
+    Q --> R{"成功?"}
+    R -->|是| S["return nil"]
+    R -->|否| T["返回最终错误"]
 
     style F fill:#f39c12,color:#fff
     style O fill:#e74c3c,color:#fff
@@ -491,27 +495,28 @@ if group.HookPath != "" {
 
 ```mermaid
 flowchart TD
-    A[syncAllBranches] --> B[git.Branches<br/>枚举所有引用]
-    B --> C[过滤: name != "HEAD"]
-    C --> D[遍历 branches]
+    A["syncAllBranches"] --> B["git.Branches\n枚举所有引用"]
+    B --> C["过滤: name != HEAD"]
+    C --> D["遍历 branches"]
     
-    D --> E[git checkout branch]
-    E --> F[遍历目标平台]
+    D --> E["git checkout branch"]
+    E --> F["遍历目标平台"]
     
-    F --> G[AddRemote target-N]
-    G --> H[pushRef<br/>refs/heads/branch]
-    H --> I{push 成功?}
-    I -->|是| J[recordSync success]
-    I -->|否| K[recordSync failed]
-    K --> L[标记失败]
+    F --> G["AddRemote target-N"]
+    G --> H["pushRef\nrefs/heads/branch"]
+    H --> I{"push 成功?"}
+    I -->|是| J["recordSync success"]
+    I -->|否| K["recordSync failed"]
+    K --> L["标记失败"]
     
-    L --> M{还有目标?}
+    J --> M{"还有目标?"}
+    L --> M
     M -->|是| F
-    M -->|否| N{还有分支?}
+    M -->|否| N{"还有分支?"}
     N -->|是| D
-    N -->|否| O{有失败?}
-    O -->|是| P[return error<br/>列出失败分支]
-    O -->|否| Q[return nil]
+    N -->|否| O{"有失败?"}
+    O -->|是| P["return error\n列出失败分支"]
+    O -->|否| Q["return nil"]
 
     style H fill:#3498db,color:#fff
 ```
@@ -900,15 +905,15 @@ case platforms.PlatformGerrit:
 
 ```mermaid
 flowchart TD
-    A[同步失败] --> B[notifySyncFailure]
-    B --> C{notifyFn 设置?}
-    C -->|否| D[无通知]
-    C -->|是| E[构建标题 + 正文]
-    E --> F[title: ⚠️ Sync Failed: group#number]
-    E --> G[body: PR 标题 / 源平台 / 目标平台 / 原因]
-    F --> H[notifyFn(title, body)]
+    A["同步失败"] --> B["notifySyncFailure"]
+    B --> C{"notifyFn 设置?"}
+    C -->|否| D["无通知"]
+    C -->|是| E["构建标题 + 正文"]
+    E --> F["title: Sync Failed: group#number"]
+    E --> G["body: PR 标题 + 源平台 + 目标平台 + 原因"]
+    F --> H["notifyFn(title, body)"]
     G --> H
-    H --> I[notifier 系统分发<br/>SMTP / Telegram / 自定义]
+    H --> I["notifier 系统分发\nSMTP / Telegram / 自定义"]
 ```
 
 ```go
@@ -1279,16 +1284,16 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    A[SyncOnMerge 入口] --> B["模式 1: syncDefaultBranch<br/>总是执行"]
-    B --> C{branch_sync == "all"?}
-    C -->|是| D["模式 2: syncAllBranches<br/>枚举所有分支 -> force push"]
-    C -->|否| E
-    D --> E{sync_tags == true?}
-    E -->|是| F["模式 3: syncAllTags<br/>枚举所有标签 -> force push"]
-    E -->|否| G
-    F --> G{sync_pr_state == true?}
-    G -->|是| H["模式 4: syncPRState<br/>匹配目标 PR -> Merge 或 Close"]
-    G -->|否| I["完成"]
+    A["SyncOnMerge 入口"] --> B["模式 1: syncDefaultBranch\n总是执行"]
+    B --> C{"branch_sync == all?"}
+    C -->|是| D["模式 2: syncAllBranches\n枚举所有分支 force push"]
+    C -->|否| TAG_CHECK{"sync_tags == true?"}
+    D --> TAG_CHECK
+    TAG_CHECK -->|是| F["模式 3: syncAllTags\n枚举所有标签 force push"]
+    TAG_CHECK -->|否| STATE_CHECK{"sync_pr_state == true?"}
+    F --> STATE_CHECK
+    STATE_CHECK -->|是| H["模式 4: syncPRState\n匹配目标 PR Merge 或 Close"]
+    STATE_CHECK -->|否| I["完成"]
 
     style B fill:#3498db,color:#fff
     style D fill:#2ecc71,color:#fff
@@ -1472,35 +1477,39 @@ getRepoURL 根据平台类型和 repo 格式（owner/repo）构造具体的 Git 
 ```mermaid
 flowchart TD
     A["getRepoURL(platform, repo)"] --> B["Split(repo, '/')"]
-    B --> C{len(parts) == 2?}
-    C -->|否| D["return error<br/>格式错误"]
+    B --> C{"len(parts) == 2?"}
+    C -->|否| D["return error\n格式错误"]
     C -->|是| E{"switch platform"}
 
-    E -->|github| F1["https://github.com/{owner}/{repo}.git"]
-    E -->|gitlab| F2["GitLabBaseURL 配置?"]
-    E -->|gitea| F3["GiteaBaseURL 配置?"]
-    E -->|forgejo| F4["ForgejoBaseURL 配置?"]
-    E -->|codeberg| F5["https://codeberg.org/{owner}/{repo}.git"]
-    E -->|bitbucket| F6["https://bitbucket.org/{owner}/{repo}.git"]
-    E -->|gerrit| F7["Tokens.Gerrit.URL 配置?"]
+    E -->|github| F1["github.com/owner/repo.git"]
+    E -->|gitlab| F2{"GitLabBaseURL 配置?"}
+    E -->|gitea| F3{"GiteaBaseURL 配置?"}
+    E -->|forgejo| F4{"ForgejoBaseURL 配置?"}
+    E -->|codeberg| F5["codeberg.org/owner/repo.git"]
+    E -->|bitbucket| F6["bitbucket.org/owner/repo.git"]
+    E -->|gerrit| F7{"Gerrit URL 配置?"}
 
-    F2 --> G2{base 为空?}
-    G2 -->|是| H2["默认 https://gitlab.com"]
+    F2 --> G2{"base 为空?"}
+    G2 -->|是| H2["默认 gitlab.com"]
     G2 -->|否| I2["使用配置的 base URL"]
-    H2 --> J2["{base}/{owner}/{repo}.git"]
+    H2 --> J2["base/owner/repo.git"]
     I2 --> J2
 
-    F3 --> G3{base 为空?}
-    G3 -->|是| H3["默认 https://gitea.example.com"]
+    F3 --> G3{"base 为空?"}
+    G3 -->|是| H3["默认 gitea 地址"]
     G3 -->|否| I3["使用配置的 base URL"]
+    H3 --> J3["base/owner/repo.git"]
+    I3 --> J3
 
-    F4 --> G4{base 为空?}
-    G4 -->|是| H4["默认 https://forgejo.example.com"]
+    F4 --> G4{"base 为空?"}
+    G4 -->|是| H4["默认 forgejo 地址"]
     G4 -->|否| I4["使用配置的 base URL"]
+    H4 --> J4["base/owner/repo.git"]
+    I4 --> J4
 
-    F7 --> G7{URL 为空?}
-    G7 -->|是| H7["return error<br/>Gerrit URL 未配置"]
-    G7 -->|否| J7["{base}/{repo}<br/>无需 .git 后缀"]
+    F7 --> G7{"URL 为空?"}
+    G7 -->|是| H7["return error\nGerrit URL 未配置"]
+    G7 -->|否| J7["base/repo\n无需 .git 后缀"]
 
     style D fill:#e74c3c,color:#fff
     style H7 fill:#e74c3c,color:#fff

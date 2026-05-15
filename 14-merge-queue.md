@@ -309,16 +309,16 @@ if pr.HasConflict && mq.Expression == "" {
 
 ```mermaid
 flowchart TD
-    A[tryAutoRebase] --> B[获取 PlatformClient]
-    B --> C[GetOwnerRepoFromGroup]
-    C --> D[GetPRBranchInfo]
-    D --> E{MaintainerCanModify?}
-    E -->|否| F[return false<br/>无操作权限]
-    E -->|是| G[构造 cloneURL + token]
-    G --> H[gitutil.Rebase<br/>(workdir, cloneURL, token, head, base, clonePath)]
-    H --> I{rebase 成功?}
-    I -->|是| J[return true<br/>冲突已解决]
-    I -->|否| K[return false<br/>冲突无法自动化解决]
+    A["tryAutoRebase"] --> B["获取 PlatformClient"]
+    B --> C["GetOwnerRepoFromGroup"]
+    C --> D["GetPRBranchInfo"]
+    D --> E{"MaintainerCanModify?"}
+    E -->|否| F["return false\n无操作权限"]
+    E -->|是| G["构造 cloneURL + token"]
+    G --> H["gitutil.Rebase\n(workdir, cloneURL, token, head, base, clonePath)"]
+    H --> I{"rebase 成功?"}
+    I -->|是| J["return true\n冲突已解决"]
+    I -->|否| K["return false\n冲突无法自动化解决"]
 ```
 
 注意：当配置了自定义合并表达式时，即使 PR 有冲突，也不会自动变基，而是留待表达式判断。
@@ -368,16 +368,16 @@ if mq.CICheckRequired && group.CIProvider != "none" && group.CIProvider != "" {
 
 ```mermaid
 flowchart TD
-    A[checkCI] --> B[查找 PlatformClient]
-    B --> C[GetOwnerRepoFromGroup]
-    C --> D[GetPRCommits 获取最新 commit]
-    D --> E{有 commits?}
-    E -->|否| F[return true, "none"]
-    E -->|是| G[取最后一个 commit SHA]
-    G --> H[GetCIStatus<br/>查询该 commit 的 CI 状态]
-    H --> I{成功?}
-    I -->|是| J[return status=="success", status, nil]
-    I -->|否| K[return false, "none", TransientError]
+    A["checkCI"] --> B["查找 PlatformClient"]
+    B --> C["GetOwnerRepoFromGroup"]
+    C --> D["GetPRCommits 获取最新 commit"]
+    D --> E{"有 commits?"}
+    E -->|否| F["return true, 'none'"]
+    E -->|是| G["取最后一个 commit SHA"]
+    G --> H["GetCIStatus\n查询该 commit 的 CI 状态"]
+    H --> I{"成功?"}
+    I -->|是| J["return status='success'"]
+    I -->|否| K["return false + TransientError"]
 ```
 
 ### 3.6 Step 5 — 表达式求值
@@ -534,42 +534,42 @@ value      → number | string | "true" | "false" | variable
 
 ```mermaid
 flowchart TD
-    A[Eval(expr, ctx)] --> B[TrimSpace]
-    B --> C{空字符串?}
-    C -->|是| D[return true]
-    C -->|否| E[evalExpr]
+    A["Eval(expr, ctx)"] --> B["TrimSpace"]
+    B --> C{"空字符串?"}
+    C -->|是| D["return true"]
+    C -->|否| E["evalExpr"]
 
-    E --> F{括号包裹?}
-    F -->|是 且 平衡| G[递归 evalExpr 去掉括号]
-    F -->|否| H{包含 OR?}
-    H -->|是| I[分割左右]
-    I --> J[evalExpr left]
-    J --> K{left=true?}
-    K -->|是| L[短路 return true]
-    K -->|否| M[evalExpr right]
+    E --> F{"括号包裹?"}
+    F -->|是 且 平衡| G["递归 evalExpr 去掉括号"]
+    F -->|否| H{"包含 OR?"}
+    H -->|是| I["分割左右"]
+    I --> J["evalExpr left"]
+    J --> K{"left=true?"}
+    K -->|是| L["短路 return true"]
+    K -->|否| M["evalExpr right"]
     
-    H -->|否| N{包含 AND?}
-    N -->|是| O[分割左右]
-    O --> P[evalExpr left]
-    P --> Q{left=false?}
-    Q -->|是| R[短路 return false]
-    Q -->|否| S[evalExpr right]
+    H -->|否| N{"包含 AND?"}
+    N -->|是| O["分割左右"]
+    O --> P["evalExpr left"]
+    P --> Q{"left=false?"}
+    Q -->|是| R["短路 return false"]
+    Q -->|否| S["evalExpr right"]
     
-    N -->|否| T{NOT 开头?}
-    T -->|是| U[evalExpr inner]
-    U --> V[return !result]
+    N -->|否| T{"NOT 开头?"}
+    T -->|是| U["evalExpr inner"]
+    U --> V["return !result"]
     
-    T -->|否| W[evalComparison]
+    T -->|否| W["evalComparison"]
     
-    W --> X{包含 == != >= <= > <?}
-    X -->|是| Y[resolve left + right]
-    Y --> Z[compare]
+    W --> X{"包含比较运算符?"}
+    X -->|是| Y["resolve left + right"]
+    Y --> Z["compare"]
     
-    X -->|否| AA{包含 IN?}
-    AA -->|是| AB[resolve left + right]
-    AB --> AC[checkIn]
+    X -->|否| AA{"包含 IN?"}
+    AA -->|是| AB["resolve left + right"]
+    AB --> AC["checkIn"]
     
-    AA -->|否| AD[resolve 单个变量作为 boolean]
+    AA -->|否| AD["resolve 单个变量作为 boolean"]
 ```
 
 ### 4.4 操作符
@@ -659,45 +659,44 @@ func Eval(expr string, ctx EvalContext) (bool, error) {
 
 ```mermaid
 flowchart TD
-    subgraph 示例表达式求值过程
-        A["表达式:<br/>approvals >= 2 AND ci == 'success'"] --> B[parse: 最外层 AND]
-        B --> C["左: approvals >= 2"]
-        B --> D["右: ci == 'success'"]
+    subgraph 示例1["简单表达式求值"]
+        A1["approvals >= 2 AND ci == 'success'"] --> B1["parse: 最外层 AND"]
+        B1 --> C1["左: approvals >= 2"]
+        B1 --> D1["右: ci == 'success'"]
         
-        C --> C1[evalComparison]
-        C1 --> C2[resolve('approvals') → 3]
-        C1 --> C3[resolve('2') → 2]
-        C1 --> C4[3 >= 2 → true]
+        C1 --> C1a["evalComparison"]
+        C1a --> C1b["resolve(approvals) → 3"]
+        C1a --> C1c["resolve(2) → 2"]
+        C1a --> C1d["3 >= 2 → true"]
         
-        D --> D1[evalComparison]
-        D1 --> D2[resolve('ci') → 'success']
-        D1 --> D3[resolve('success') → 'success']
-        D1 --> D4['success' == 'success' → true]
+        D1 --> D1a["evalComparison"]
+        D1a --> D1b["resolve(ci) → 'success'"]
+        D1a --> D1c["resolve('success') → 'success'"]
+        D1a --> D1d["'success' == 'success' → true"]
         
-        C4 --> E{AND 短路?}
-        D4 --> E
-        E -->|左 true, 右 true| F[最终结果: true ✓]
+        C1d --> E1{"AND 短路?"}
+        D1d --> E1
+        E1 -->|左 true, 右 true| F1["最终结果: true"]
     end
 
-    subgraph 复杂表达式求值过程
-        G["表达式:<br/>(approvals >= 1 AND ci == 'success')<br/>OR (age_hours > 24)"]
-        G --> H[parse: 最外层 OR]
-        H --> I["左: (approvals >= 1 AND ci == 'success')"]
-        H --> J["右: age_hours > 24"]
+    subgraph 示例2["复杂表达式求值"]
+        A2["(approvals >= 1 AND ci == 'success') OR (age_hours > 24)"] --> B2["parse: 最外层 OR"]
+        B2 --> C2["左: (approvals >= 1 AND ci == 'success')"]
+        B2 --> D2["右: age_hours > 24"]
         
-        I --> I1[去掉括号]
-        I1 --> I2[parse: AND]
-        I2 --> I3["左: approvals >= 1 → true"]
-        I2 --> I4["右: ci == 'success' → false"]
-        I3 --> I5{AND 短路}
-        I4 --> I5
-        I5 --> I6["左 true, 右 false → false"]
+        C2 --> C2a["去掉括号"]
+        C2a --> C2b["parse: AND"]
+        C2b --> C2c["左: approvals >= 1 → true"]
+        C2b --> C2d["右: ci == 'success' → false"]
+        C2c --> C2e{"AND 短路?"}
+        C2d --> C2e
+        C2e --> C2f["左 true, 右 false → false"]
         
-        I6 --> K{OR 短路?}
-        J --> J1[evalComparison]
-        J1 --> J2["age_hours=12 > 24 → false"]
-        J2 --> K
-        K -->|左 false, 右 false| L["最终结果: false ✗"]
+        C2f --> E2{"OR 短路?"}
+        D2 --> D2a["evalComparison"]
+        D2a --> D2b["age_hours=12 > 24 → false"]
+        D2b --> E2
+        E2 -->|左 false, 右 false| F2["最终结果: false"]
     end
 ```
 

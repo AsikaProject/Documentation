@@ -477,32 +477,38 @@ i18n.Register("fr", map[string]string{
 })
 ```
 
-### Fallback Behavior
+### 回退行为（Fallback Behavior）
+
+当请求的翻译 key 在当前语言中不存在时，系统按照以下优先级回退：
 
 ```mermaid
 flowchart TD
-    A[T('key')] --> B{Current locale has 'key'?}
-    B -->|Yes| C[Return translation with formatting]
-    B -->|No| D{Current locale is English?}
-    D -->|Yes| E[Return raw 'key']
-    D -->|No| F{English has 'key'?}
-    F -->|Yes| C
-    F -->|No| E
+    A["i18n.T('key', args...)"] --> B{"当前语言有该 key?"}
+    B -->|是| C["返回翻译结果\n(带格式化参数)"]
+    B -->|否| D{"当前语言是英文?"}
+    D -->|是| E["返回原始 key 字符串"]
+    D -->|否| F{"英文语言有该 key?"}
+    F -->|是| C
+    F -->|否| E
 ```
 
-This ensures:
-- If a translation exists in the current locale, it's used
-- If not, English is tried as fallback
-- If neither has the key, the raw key string is displayed (degrading gracefully)
+这种三级回退策略保证了：
+- 当前语言有翻译 → 使用当前语言
+- 当前语言无翻译，英文有 → 回退到英文
+- 英文也没有 → 返回原始 key 字符串（优雅降级）
 
-### Translation Key Coverage
+### 翻译 key 覆盖范围
 
-| Locale | Key Count | File |
-|--------|-----------|------|
-| English | 227 | `en.json` |
-| Chinese | 232 | `zh.json` |
+各语言文件的翻译 key 数量统计：
 
-Chinese has slightly more keys (232 vs 227), indicating some locale-specific keys exist (e.g., for Chinese-specific UI patterns or date formats).
+```mermaid
+flowchart LR
+    A["en.json\n227 个 key"] --> B["覆盖全部功能模块"]
+    C["zh.json\n232 个 key"] --> D["与英文完全对应"]
+    D --> E["额外 5 个 key\n(cpu_threads 等)"]
+```
+
+中文比英文多 5 个 key（232 vs 227），这些是中文特有的配置项说明，如 CPU 线程控制（settings.cpu_threads、settings.min_procs、settings.max_procs）等。所有公共功能模块的 key 在两个语言中完全对齐。
 
 ## 翻译 key 分类（基于 en.json 前 30 行分析）
 

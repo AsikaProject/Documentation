@@ -92,63 +92,63 @@ Local-only fields (`IsApproved`, `SpamFlag`, `CreatedAt`) are preserved from the
 
 ```mermaid
 flowchart TD
-    subgraph "入口"
-        A1[Start] --> A2[解析 PollingInterval]
-        A2 --> A3[创建 time.Ticker]
-        A3 --> A4{收到 tick?}
+    subgraph 入口["入口"]
+        A1["Start"] --> A2["解析 PollingInterval"]
+        A2 --> A3["创建 time.Ticker"]
+        A3 --> A4{"收到 tick?"}
         A4 -->|否| A4
-        A4 -->|是| A5[pollOnce]
+        A4 -->|是| A5["pollOnce"]
     end
 
-    subgraph "pollOnce"
-        A5 --> B1[遍历 cfg.RepoGroups]
-        B1 --> B2[获取 RepoGroupConfig]
-        B2 --> B3[pollRepoGroup]
-        B3 --> B4{pollRepoGroup 返回?}
-        B4 --> B5[累加 success/failed 计数]
-        B5 --> B6{还有下一个 RepoGroup?}
+    subgraph pollOnce["pollOnce"]
+        A5 --> B1["遍历 RepoGroups"]
+        B1 --> B2["获取 RepoGroupConfig"]
+        B2 --> B3["pollRepoGroup"]
+        B3 --> B4{"pollRepoGroup 返回?"}
+        B4 --> B5["累加 success/failed 计数"]
+        B5 --> B6{"还有下一个\nRepoGroup?"}
         B6 -->|是| B1
-        B6 -->|否| B7[记录日志: 本次轮询结果]
+        B6 -->|否| B7["记录轮询结果"]
         B7 --> A4
     end
 
-    subgraph "pollRepoGroup"
-        B3 --> C1[检查 mode]
-        C1 --> C2{mode == single?}
-        C2 -->|是| C3[解析 MirrorPlatform]
-        C3 --> C4[查找对应 client]
-        C4 --> C5[pollPlatform(client, repoGroup, platform, repo)]
-        C2 -->|否| C6[遍历所有平台: GitHub/GitLab/Gitea]
-        C6 --> C7[对每个有配置的平台]
-        C7 --> C8[pollPlatform]
+    subgraph pollRepoGroup["pollRepoGroup"]
+        B3 --> C1["检查 mode"]
+        C1 --> C2{"mode 为\nsingle?"}
+        C2 -->|是| C3["解析 MirrorPlatform"]
+        C3 --> C4["查找对应 client"]
+        C4 --> C5["pollPlatform 调用"]
+        C2 -->|否| C6["遍历所有平台\nGitHub/GitLab/Gitea"]
+        C6 --> C7["对每个有配置的平台"]
+        C7 --> C8["pollPlatform 调用"]
     end
 
-    subgraph "pollPlatform"
-        C5 --> D1[ListPRs(owner, repo, state=all)]
+    subgraph pollPlatform["pollPlatform"]
+        C5 --> D1["ListPRs 获取 PR 列表"]
         C8 --> D1
-        D1 --> D2{获取 PR 列表成功?}
-        D2 -->|否| D3[记录 error 日志, 返回 failed=1]
-        D2 -->|是| D4[遍历每个 PR]
-        D4 --> D5{State == closed && MergedAt != zero?}
-        D5 -->|是| D6[改为 merged]
-        D5 -->|否| D7[保持原状态]
-        D6 --> D8[构建 key: repoGroup#platform#prNumber]
+        D1 --> D2{"获取列表\n成功?"}
+        D2 -->|否| D3["记录 error 日志"]
+        D2 -->|是| D4["遍历每个 PR"]
+        D4 --> D5{"状态为 closed\n且有合并时间?"}
+        D5 -->|是| D6["改为 merged 状态"]
+        D5 -->|否| D7["保持原状态"]
+        D6 --> D8["构建 key\nrepoGroup:platform:prNumber"]
         D7 --> D8
-        D8 --> D9[从 bbolt 读取已存记录]
-        D9 --> D10{记录存在?}
-        D10 -->|是| D11[比较 State 变化]
-        D10 -->|否| D12[新建 PR, 设置 CreatedAt=now]
-        D11 --> D13{State 变化?}
-        D13 -->|是| D14[发布对应事件]
-        D13 -->|否| D15[不发布事件]
-        D14 --> D16[保留本地字段: IsApproved, SpamFlag]
-        D12 --> D17[发布 EventPROpened]
-        D16 --> D18[序列化 PR → JSON]
+        D8 --> D9["从 bbolt 读取已存记录"]
+        D9 --> D10{"记录\n存在?"}
+        D10 -->|是| D11["比较 State 变化"]
+        D10 -->|否| D12["新建 PR\n设置 CreatedAt"]
+        D11 --> D13{"State\n变化?"}
+        D13 -->|是| D14["发布对应事件"]
+        D13 -->|否| D15["不发布事件"]
+        D14 --> D16["保留本地字段\nIsApproved/SpamFlag"]
+        D12 --> D17["发布 EventPROpened"]
+        D16 --> D18["序列化 PR 为 JSON"]
         D17 --> D18
-        D18 --> D19[写入 bbolt (批量)]
-        D19 --> D20{所有 PR 处理完?}
+        D18 --> D19["写入 bbolt"]
+        D19 --> D20{"全部 PR\n处理完?"}
         D20 -->|否| D4
-        D20 -->|是| D21[返回 success/failed 计数]
+        D20 -->|是| D21["返回计数"]
     end
 ```
 
@@ -156,51 +156,51 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph "从平台获取新状态"
-        A1[ListPRs 返回 PR 列表] --> A2[对每个 PR]
-        A2 --> A3[提取 key: repoGroup#platform#prNumber]
-        A3 --> A4[db.Get 查询 bbolt]
+    subgraph 获取新状态["从平台获取新状态"]
+        A1["ListPRs 返回 PR 列表"] --> A2["对每个 PR"]
+        A2 --> A3["提取 key\nrepoGroup:platform:prNumber"]
+        A3 --> A4["db.Get 查询 bbolt"]
     end
 
-    subgraph "读取已存储状态"
-        A4 --> B1{data == nil?}
-        B1 -->|是| B2[全新 PR]
-        B1 -->|否| B3[json.Unmarshal 反序列化]
-        B3 --> B4{反序列化成功?}
-        B4 -->|否| B5[视为新 PR, 保留原始数据]
+    subgraph 读取已存储["读取已存储状态"]
+        A4 --> B1{"data 为\n空?"}
+        B1 -->|是| B2["全新 PR"]
+        B1 -->|否| B3["json.Unmarshal 反序列化"]
+        B3 --> B4{"反序列化\n成功?"}
+        B4 -->|否| B5["视为新 PR\n保留原始数据"]
     end
 
-    subgraph "状态比较"
-        B2 --> C1[pr.CreatedAt = time.Now()]
-        C1 --> C2[pr.UpdatedAt = time.Now()]
-        C2 --> C3[发布 EventPROpened]
+    subgraph 状态比较["状态比较"]
+        B2 --> C1["设置 CreatedAt\n为当前时间"]
+        C1 --> C2["设置 UpdatedAt\n为当前时间"]
+        C2 --> C3["发布 EventPROpened"]
 
-        B5 --> C4{existing.State == pr.State?}
-        C4 -->|是| C5[无状态变化]
-        C4 -->|否| C6{pr.State 是?}
+        B5 --> C4{"新旧状态\n相同?"}
+        C4 -->|是| C5["无状态变化\n保留本地字段"]
+        C4 -->|否| C6{"新状态\n是什么?"}
     end
 
-    subgraph "事件发布"
-        C6 -->|"open"| D1[EventPROpened]
-        C6 -->|"closed"| D2[EventPRClosed]
-        C6 -->|"merged"| D3[EventPRMerged]
-        D1 --> D4[发布事件到 Event Bus]
+    subgraph 事件发布["事件发布"]
+        C6 -->|open| D1["EventPROpened"]
+        C6 -->|closed| D2["EventPRClosed"]
+        C6 -->|merged| D3["EventPRMerged"]
+        D1 --> D4["发布到 Event Bus"]
         D2 --> D4
         D3 --> D4
     end
 
-    subgraph "本地字段保留"
-        C5 --> E1[pr.IsApproved = existing.IsApproved]
-        E1 --> E2[pr.SpamFlag = existing.SpamFlag]
-        E2 --> E3[保留 existing.CreatedAt]
+    subgraph 本地保留["本地字段保留"]
+        C5 --> E1["保留 IsApproved"]
+        E1 --> E2["保留 SpamFlag"]
+        E2 --> E3["保留 CreatedAt"]
         D4 --> E1
     end
 
-    subgraph "持久化"
-        E3 --> F1[JSON 序列化]
+    subgraph 持久化["持久化"]
+        E3 --> F1["JSON 序列化"]
         C3 --> F1
-        F1 --> F2[db.PutPRWithIndex]
-        F2 --> F3[bbolt 存储完成]
+        F1 --> F2["db.PutPRWithIndex"]
+        F2 --> F3["bbolt 存储完成"]
     end
 ```
 
@@ -208,49 +208,49 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph "正常 Webhook 模式"
-        A1[应用启动] --> A2[配置为 webhook 模式]
-        A2 --> A3[正常接收 webhook 事件]
-        A3 --> A4[Webhook 健康检查]
-        A4 --> A5{健康检查通过?}
-        A5 -->|是| A6[重置失败计数]
+    subgraph 正常模式["正常 Webhook 模式"]
+        A1["应用启动"] --> A2["配置为 webhook 模式"]
+        A2 --> A3["正常接收 webhook 事件"]
+        A3 --> A4["Webhook 健康检查"]
+        A4 --> A5{"健康检查\n通过?"}
+        A5 -->|是| A6["重置失败计数"]
         A6 --> A3
     end
 
-    subgraph "健康检查失败"
-        A5 -->|否| B1[递增失败计数]
-        B1 --> B2{失败次数 >= 阈值?}
+    subgraph 失败处理["健康检查失败"]
+        A5 -->|否| B1["递增失败计数"]
+        B1 --> B2{"失败次数\n达到阈值?"}
         B2 -->|否| A3
-        B2 -->|是| B3[触发降级机制]
+        B2 -->|是| B3["触发降级机制"]
     end
 
-    subgraph "降级流程"
-        B3 --> C1[遍历所有 RepoGroups]
-        C1 --> C2[对每个 group 调用 SetForcePoll(repoGroup, true)]
-        C2 --> C3[启动 StartForced 循环]
-        C3 --> C4[创建独立 Ticker]
+    subgraph 降级流程["降级流程"]
+        B3 --> C1["遍历所有 RepoGroups"]
+        C1 --> C2["调用 SetForcePoll\n开启强制轮询"]
+        C2 --> C3["启动 StartForced 循环"]
+        C3 --> C4["创建独立 Ticker"]
     end
 
-    subgraph "强制轮询"
-        C4 --> D1[收到 tick]
-        D1 --> D2[pollForced]
-        D2 --> D3[加读锁 forcePollMu.RLock]
-        D3 --> D4[遍历 forcePoll map]
-        D4 --> D5{forcePoll[group] == true?}
-        D5 -->|是| D6[查找对应的 RepoGroupConfig]
-        D6 --> D7[pollRepoGroup(rg)]
-        D7 --> D8[记录日志: forced poll complete]
-        D5 -->|否| D9[跳过该 group]
-        D8 --> D10[解锁 forcePollMu.RUnlock]
+    subgraph 强制轮询["强制轮询"]
+        C4 --> D1["收到 tick"]
+        D1 --> D2["pollForced"]
+        D2 --> D3["加读锁\nforcePollMu.RLock"]
+        D3 --> D4["遍历 forcePoll map"]
+        D4 --> D5{"该 group\n被标记?"}
+        D5 -->|是| D6["查找 RepoGroupConfig"]
+        D6 --> D7["pollRepoGroup"]
+        D7 --> D8["记录 forced poll 日志"]
+        D5 -->|否| D9["跳过该 group"]
+        D8 --> D10["解锁\nforcePollMu.RUnlock"]
         D9 --> D10
         D10 --> D1
     end
 
-    subgraph "恢复"
-        C4 --> E1{收到 webhook 健康恢复?}
-        E1 -->|是| E2[遍历所有 groups]
-        E2 --> E3[SetForcePoll(repoGroup, false)]
-        E3 --> E4[停止强制轮询 Ticker]
+    subgraph 恢复["恢复"]
+        C4 --> E1{"收到 webhook\n健康恢复?"}
+        E1 -->|是| E2["遍历所有 groups"]
+        E2 --> E3["SetForcePoll\n设为 false"]
+        E3 --> E4["停止强制轮询 Ticker"]
         E4 --> A3
     end
 ```
@@ -460,59 +460,59 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
     state "PR 初始状态" as INIT
-    state "活跃 (Active)" as ACTIVE
+    state "活跃" as ACTIVE
     state "检查中" as CHECKING
-    state "跳过 (Skip)" as SKIP
-    state "标记 Stale (Phase 1)" as MARKING
+    state "跳过" as SKIP
+    state "标记 Stale" as MARKING
     state "已标记 Stale" as STALE
-    state "准备关闭 (Phase 2)" as CLOSING
+    state "准备关闭" as CLOSING
     state "已关闭" as CLOSED
 
-    [*] --> ACTIVE: PR 创建或更新
+    INIT --> ACTIVE: PR 创建或更新
     ACTIVE --> CHECKING: CheckRepoGroup 触发
 
     state CHECKING {
-        [*] --> C1{SkipDraftPRs && IsDraft?}
-        C1 -->|是| C2[跳过]
-        C1 -->|否| C3{有豁免标签?}
+        state 检查条件 {
+            C1: 判断是否跳过
+        }
+        C1 --> C1a{"是 Draft 且\nSkipDraftPRs?"}
+        C1a -->|是| C2["跳过"]
+        C1a -->|否| C3{"有豁免\n标签?"}
         C3 -->|是| C2
-        C3 -->|否| C4[计算不活动天数]
-        C4 --> C5{Days >= DaysUntilStale?}
-        C5 -->|否| C6[不处理]
-    }
+        C3 -->|否| C4["计算不活动天数"]
+        C4 --> C5{"天数达到\nStale 阈值?"}
+        C5 -->|否| C6["不处理"]
+    end
 
-    CHECKING --> SKIP: C2
-    CHECKING --> ACTIVE: C6
-    CHECKING --> MARKING: C5 且无 stale 标签
+    CHECKING --> SKIP: 条件满足
+    CHECKING --> ACTIVE: 不处理
+    CHECKING --> MARKING: 需要标记 stale
 
     state MARKING {
-        [*] --> M1[ensureLabelExists]
-        M1 --> M2[AddLabel: stale]
-        M2 --> M3[renderComment]
-        M3 --> M4[CommentPR]
-        M4 --> M5[NotifyOnStale?]
-        M5 -->|是| M6[sendNotification]
-        M5 -->|否| M7[Publish EventPRLabeled]
+        M1["ensureLabelExists"] --> M2["AddLabel: stale"]
+        M2 --> M3["renderComment"]
+        M3 --> M4["CommentPR"]
+        M4 --> M5{"NotifyOnStale?"}
+        M5 -->|是| M6["sendNotification"]
+        M5 -->|否| M7["Publish EventPRLabeled"]
         M6 --> M7
-        M7 --> [*]
-    }
+    end
 
     MARKING --> STALE
 
     STALE --> CHECKING_AGAIN: 下一次检查
     state CHECKING_AGAIN {
-        [*] --> N1[重新计算不活动天数]
-        N1 --> N2{Days >= Stale + Close?}
-        N2 -->|否| N3[保持 stale]
-        N2 -->|是| N4{DaysUntilClose > 0?}
+        N1["重新计算天数"] --> N2{"天数超过\nStale+Close?"}
+        N2 -->|否| N3["保持 stale"]
+        N2 -->|是| N4{"DaysUntilClose\n大于 0?"}
         N4 -->|否| N3
     end
 
-    CHECKING_AGAIN --> STALE: N3
-    CHECKING_AGAIN --> CLOSING: N4 且超时
+    CHECKING_AGAIN --> STALE: 保持
+    CHECKING_AGAIN --> CLOSING: 超时关闭
 
     state CLOSING {
-        [*] --> O1[ClosePR]
+        O1["ClosePR"]
         O1 --> O2[CommentPR: close 模板]
         O2 --> O3[Notify]
         O3 --> O4[Publish EventPRClosed]
@@ -679,48 +679,47 @@ func renderComment(tmpl string, data commentData) (string, error) {
 
 ```mermaid
 flowchart TD
-    subgraph "输入准备"
-        A1[从配置读取 CommentOnStale / CommentOnClose] --> A2{模板为空?}
-        A2 -->|是| A3[使用默认模板]
-        A2 -->|否| A4[使用自定义模板]
+    subgraph 输入准备["输入准备"]
+        A1["读取 CommentOnStale\n或 CommentOnClose 配置"] --> A2{"模板\n为空?"}
+        A2 -->|是| A3["使用默认模板"]
+        A2 -->|否| A4["使用自定义模板"]
     end
 
-    subgraph "数据准备"
-        A3 --> B1[计算 daysInactive]
+    subgraph 数据准备["数据准备"]
+        A3 --> B1["计算 daysInactive"]
         A4 --> B1
-        B1 --> B2[计算 closeIn]
-        B2 --> B3{exemptLabels 非空?}
-        B3 -->|是| B4[取第一个豁免标签]
-        B3 -->|否| B5[exemptLabel = 空字符串]
-        B4 --> B6[构建 commentData 结构体]
+        B1 --> B2["计算 closeIn"]
+        B2 --> B3{"exemptLabels\n非空?"}
+        B3 -->|是| B4["取第一个豁免标签"]
+        B3 -->|否| B5["exemptLabel 置空"]
+        B4 --> B6["构建 commentData\n{Days, CloseIn, ExemptLabel}"]
         B5 --> B6
-        B6 --> B7[commentData{Days, CloseIn, ExemptLabel}]
     end
 
-    subgraph "模板解析"
-        B7 --> C1[template.New("comment")]
-        C1 --> C2[.Parse(tmpl)]
-        C2 --> C3{解析成功?}
-        C3 -->|否| C4[返回错误]
-        C3 -->|是| C5[模板 AST 构建完成]
+    subgraph 模板解析["模板解析"]
+        B6 --> C1["template.New 创建"]
+        C1 --> C2[".Parse 解析模板"]
+        C2 --> C3{"解析\n成功?"}
+        C3 -->|否| C4["返回错误"]
+        C3 -->|是| C5["模板 AST 构建完成"]
     end
 
-    subgraph "模板执行"
-        C5 --> D1[创建 bytes.Buffer]
-        D1 --> D2[.Execute(&buf, data)]
-        D2 --> D3{执行成功?}
-        D3 -->|否| D4[返回错误]
-        D3 -->|是| D5[buf.String() 获取渲染结果]
+    subgraph 模板执行["模板执行"]
+        C5 --> D1["创建 bytes.Buffer"]
+        D1 --> D2[".Execute 执行渲染"]
+        D2 --> D3{"执行\n成功?"}
+        D3 -->|否| D4["返回错误"]
+        D3 -->|是| D5["buf.String()\n获取渲染结果"]
     end
 
-    subgraph "输出"
-        C4 --> E1[回退: 使用原始模板字符串]
+    subgraph 输出["输出"]
+        C4 --> E1["回退到原始模板字符串"]
         D4 --> E1
-        D5 --> E2[返回渲染后的评论内容]
-        E1 --> E3[评论内容包含原始模板而非渲染数据]
-        E2 --> E4[评论内容包含动态数据]
+        D5 --> E2["返回渲染后的评论"]
+        E1 --> E3["评论含原始模板\n非渲染数据"]
+        E2 --> E4["评论含动态数据"]
 
-        E3 --> F[client.CommentPR]
+        E3 --> F["client.CommentPR"]
         E4 --> F
     end
 ```

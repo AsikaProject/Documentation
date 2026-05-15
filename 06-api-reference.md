@@ -889,7 +889,7 @@ gin.H{
 
 ```mermaid
 graph TD
-    subgraph "层 1：全局中间件链"
+    subgraph 中间件链["层 1：全局中间件链"]
         Init["initCheckMiddleware"] --> Locale["LocaleMiddleware"]
         Locale --> Log["Logger"]
         Log --> Recov["Recovery"]
@@ -900,21 +900,21 @@ graph TD
         Auth --> FP["FingerprintMiddleware (可选)"]
     end
 
-    subgraph "层 2：路由分发"
+    subgraph 路由分发["层 2：路由分发"]
         FP --> Router{"路由匹配"}
         Router -- "公开端点" --> PublicHandler["公开处理器"]
-        Router -- "Webhook" --> WebhookHandler["Webhook 处理器<br/>(签名验证)"]
+        Router -- "Webhook" --> WebhookHandler["Webhook 处理器\n(签名验证)"]
         Router -- "SSR 页面" --> SSRCheck["SSRAuthRequired"]
         Router -- "API v1" --> APIRoute["/api/v1 路由组"]
     end
 
-    subgraph "层 3：API 保护"
+    subgraph API保护["层 3：API 保护"]
         APIRoute --> AuthCheck["RequireAuth()"]
         AuthCheck --> GroupRouter["子路由组分发"]
     end
 
-    subgraph "层 4：资源隔离 + 操作权限"
-        GroupRouter --> ResourceM["RequireRepoGroupAccess<br/>RequireSpaceAccess<br/>等"]
+    subgraph 资源权限["层 4：资源隔离 + 操作权限"]
+        GroupRouter --> ResourceM["RequireRepoGroupAccess\nRequireSpaceAccess\n等"]
         ResourceM --> PermM["RequireRole / RequireAnyRole"]
         PermM --> OpM["RequirePermission"]
         OpM --> Handler["最终处理器"]

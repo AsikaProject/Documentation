@@ -136,55 +136,55 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph "前置过滤"
-        A1[Scan() 被定时器触发] --> A2{Spam.Enabled?}
-        A2 -->|否| A3[直接返回]
-        A2 -->|是| A4[解析 TimeWindow 配置]
-        A4 --> A5[计算截止时间: now - window]
-        A5 --> A6[遍历 bbolt BucketPRs]
-        A6 --> A7{CreatedAt > cutoff?}
-        A7 -->|否| A8[跳过该 PR]
-        A7 -->|是| A9{SpamFlag == true?}
+    subgraph 前置过滤["前置过滤"]
+        A1["Scan 被定时器触发"] --> A2{"Spam 功能启用?"}
+        A2 -->|否| A3["直接返回"]
+        A2 -->|是| A4["解析 TimeWindow 配置"]
+        A4 --> A5["计算截止时间\nnow - window"]
+        A5 --> A6["遍历 bbolt 中 PR 记录"]
+        A6 --> A7{"创建时间在\n窗口内?"}
+        A7 -->|否| A8["跳过该 PR"]
+        A7 -->|是| A9{"已被标记为\nSpam?"}
         A9 -->|是| A8
-        A9 -->|否| A10[加入候选列表]
-        A8 --> A11[继续遍历下一个]
+        A9 -->|否| A10["加入候选列表"]
+        A8 --> A11["继续遍历下一个"]
         A11 --> A6
-        A10 --> A12[候选列表构建完成]
+        A10 --> A12["候选列表构建完成"]
     end
 
-    subgraph "双重检测"
-        A12 --> B1{TriggerOnAuthor?}
-        B1 -->|是| B2[按 Author 分组]
-        B2 --> B3[统计每组 PR 数量]
-        B3 --> B4{Count >= Threshold?}
-        B4 -->|是| B5[将该作者所有 PR 标记入 spamMap]
-        B4 -->|否| B6[跳过该组]
-        B5 --> B7{TriggerOnTitleKw?}
+    subgraph 双重检测["双重检测"]
+        A12 --> B1{"开启作者检测?"}
+        B1 -->|是| B2["按 Author 分组"]
+        B2 --> B3["统计每组 PR 数量"]
+        B3 --> B4{"数量达到\n阈值?"}
+        B4 -->|是| B5["该作者所有 PR\n标记入 spamMap"]
+        B4 -->|否| B6["跳过该组"]
+        B5 --> B7{"开启标题\n检测?"}
         B6 --> B7
         B1 -->|否| B7
-        B7 -->|是| B8[遍历每个候选 PR]
-        B8 --> B9[遍历每个关键词]
-        B9 --> B10[strings.Contains 大小写不敏感匹配]
-        B10 -->|匹配| B11[标记入 spamMap, break]
-        B10 -->|不匹配| B12[继续下一个关键词]
+        B7 -->|是| B8["遍历每个候选 PR"]
+        B8 --> B9["遍历每个关键词"]
+        B9 --> B10["strings.Contains\n大小写不敏感匹配"]
+        B10 -->|匹配| B11["标记入 spamMap"]
+        B10 -->|不匹配| B12["继续下一个关键词"]
         B12 --> B9
-        B11 --> B13[下一个 PR]
-        B8 --> B14{所有 PR 处理完毕?}
+        B11 --> B13["处理下一个 PR"]
+        B13 --> B14{"全部 PR\n处理完毕?"}
         B14 -->|否| B8
-        B14 -->|是| B15[spamMap 去重合并]
+        B14 -->|是| B15["spamMap 去重合并"]
         B7 -->|否| B15
     end
 
-    subgraph "后续处理"
-        B15 --> C1{spamMap 为空?}
-        C1 -->|是| C2[记录日志: 未发现 spam]
-        C1 -->|否| C3[遍历 spamMap]
-        C3 --> C4[创建 30s 超时 context]
-        C4 --> C5[HandleSpamWithContext]
-        C5 --> C6[Publish EventSpamDetected]
-        C6 --> C7[取消 context]
-        C7 --> C8[记录 warn 日志: 检测结果]
-        C2 --> C9[本次扫描结束]
+    subgraph 后续处理["后续处理"]
+        B15 --> C1{"spamMap 为空?"}
+        C1 -->|是| C2["记录日志\n未发现 spam"]
+        C1 -->|否| C3["遍历 spamMap"]
+        C3 --> C4["创建 30s 超时 context"]
+        C4 --> C5["HandleSpamWithContext"]
+        C5 --> C6["Publish EventSpamDetected"]
+        C6 --> C7["取消 context"]
+        C7 --> C8["记录 warn 日志"]
+        C2 --> C9["本次扫描结束"]
         C8 --> C9
     end
 ```
@@ -236,36 +236,32 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph "输入"
-        A[候选 PR 列表 + TriggerOnTitleKw 关键词列表] --> B[外层循环: 遍历每个 PR]
+    subgraph 输入["输入"]
+        A["候选 PR 列表\n+ 关键词列表"] --> B["外层循环\n遍历每个 PR"]
     end
 
-    subgraph "关键词匹配"
-        B --> C[内层循环: 遍历每个关键词]
-        C --> D[pr.Title 转小写]
-        D --> E[keyword 转小写]
-        E --> F[strings.Contains 检查]
-        F -->|匹配| G[将 pr.ID 加入 spamMap]
-        G --> H[break 跳出内层循环]
-        F -->|不匹配| I{还有下一个关键词?}
+    subgraph 关键词匹配["关键词匹配"]
+        B --> C["内层循环\n遍历每个关键词"]
+        C --> D["pr.Title 转小写"]
+        D --> E["keyword 转小写"]
+        E --> F["strings.Contains 检查"]
+        F -->|匹配| G["pr.ID 加入 spamMap"]
+        G --> H["break 跳出内层循环"]
+        F -->|不匹配| I{"还有关键词?"}
         I -->|是| C
     end
 
-    subgraph "循环控制"
-        H --> J{还有下一个 PR?}
+    subgraph 循环控制["循环控制"]
+        H --> J{"还有 PR?"}
         I -->|否| J
         J -->|是| B
-        J -->|否| K[spamMap 构建完成]
+        J -->|否| K["spamMap 构建完成"]
     end
 
-    subgraph "输出"
-        K --> L[转换 spamMap 为 []*PRRecord]
-        L --> M[返回检测结果]
+    subgraph 输出["输出"]
+        K --> L["spamMap 转 PR 列表"]
+        L --> M["返回检测结果"]
     end
-
-    style A fill:#fff3e0
-    style K fill:#fff3e0
-    style M fill:#fff3e0
 ```
 
 设计原理说明：标题关键词检测利用了 spam 内容在标题层面就暴露特征这一规律。真正的 spam 往往在标题中包含诱骗性词汇，而正常 PR 的标题通常是技术性的。使用 `strings.Contains` 而非精确匹配的目的是捕获变体写法（如 "Buy Now!!!" 仍能匹配 "buy now"）。大小写不敏感处理是为了绕过 spam 作者的大小写变换技巧。break 优化确保一旦匹配就停止后续关键词检查，提高扫描效率。
@@ -632,16 +628,16 @@ The system prioritizes **marking the PR as spam in the database** above all else
 
 ```mermaid
 flowchart TD
-    A[Scan() 开始] --> B[遍历 bbolt 全部 PR]
-    B --> C{pr.SpamFlag == true?}
-    C -->|是| D[跳过该 PR]
-    C -->|否| E{pr.CreatedAt > cutoff?}
-    E -->|是| F[加入候选列表]
+    A["Scan 开始"] --> B["遍历 bbolt 全部 PR"]
+    B --> C{"SpamFlag\n已标记?"}
+    C -->|是| D["跳过该 PR"]
+    C -->|否| E{"创建时间\n在窗口内?"}
+    E -->|是| F["加入候选列表"]
     E -->|否| D
-    D --> G[继续遍历]
+    D --> G["继续遍历"]
     G --> B
-    F --> H[候选列表完成]
-    H --> I[开始检测...]
+    F --> H["候选列表完成"]
+    H --> I["开始检测"]
 ```
 
 设计理由: 双重过滤机制（`SpamFlag` 检查 + 时间窗口检查）确保了已处理的 PR 不会被重复检测。即使系统在短时间内被多次调用 `Scan()`，已标记的 PR 也不会再次进入处理流程。这种防御性编程避免了在极端情况下（如 Ticker 抖动导致 Scan 被快速连续触发）出现重复关闭通知。
@@ -741,30 +737,31 @@ Spam 检测的通知通过 `sendSpamNotificationWithContext` 实现，与系统�
 
 ```mermaid
 flowchart TD
-    A[触发通知] --> B[遍历 cfg.Notify 列表]
-    B --> C[根据 nc.Type 创建 Notifier]
-    C --> D{Notifier 类型}
-    D -->|smtp| E[SMTPNotifier]
-    D -->|wecom| F[WeComNotifier]
-    D -->|github_at| G[GitHubAtNotifier]
-    D -->|gitlab_at| H[GitLabAtNotifier]
-    D -->|gitea_at| I[GiteaAtNotifier]
-    D -->|dingtalk| J[DingTalkNotifier]
-    D -->|其他| K[continue 跳过]
-    E --> L[组装通知内容]
+    A["触发通知"] --> B["遍历 Notify 配置列表"]
+    B --> C["根据类型创建 Notifier"]
+    C --> D{"Notifier 类型判断"}
+    D -->|smtp| E["SMTPNotifier"]
+    D -->|wecom| F["WeComNotifier"]
+    D -->|github_at| G["GitHubAtNotifier"]
+    D -->|gitlab_at| H["GitLabAtNotifier"]
+    D -->|gitea_at| I["GiteaAtNotifier"]
+    D -->|dingtalk| J["DingTalkNotifier"]
+    D -->|其他| K["continue 跳过"]
+    E --> L["组装通知内容"]
     F --> L
     G --> L
     H --> L
     I --> L
     J --> L
-    L --> M[调用 n.Send(ctx, title, body)]
-    M --> N{发送成功?}
-    N -->|否| O[记录 error 日志]
-    N -->|是| P[记录 info 日志]
-    O --> Q{还有下一个通知渠道?}
+    K --> L
+    L --> M["调用 n.Send 发送通知"]
+    M --> N{"发送成功?"}
+    N -->|否| O["记录 error 日志"]
+    N -->|是| P["记录 info 日志"]
+    O --> Q{"还有通知渠道?"}
     P --> Q
     Q -->|是| B
-    Q -->|否| R[通知流程结束]
+    Q -->|否| R["通知流程结束"]
 ```
 
 ### 通知内容格式

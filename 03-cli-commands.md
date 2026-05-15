@@ -437,37 +437,32 @@ asika pr spam default 42 --undo
 
 ```mermaid
 sequenceDiagram
-    participant User as 用户终端
+    participant U as 用户终端
     participant CLI as asika CLI
     participant HTTP as net/http Client
     participant MW as asikad 中间件链
-    participant Route as Gin 路由
-    participant Handler as handlers/pr/approve.go
-    participant Platform as GitHub API
+    participant R as Gin 路由
+    participant H as PR Handler
+    participant P as GitHub API
     participant EB as Event Bus
     participant WA as Writer Actor
     participant DB as bbolt
 
-    User->>CLI: asika pr approve default 42
-    CLI->>CLI: Cobra 解析 -> prApproveCmd.Run
-    Note over CLI: fmt.Sprintf(".../repos/%s/prs/%s/approve", "default", "42")
-    CLI->>HTTP: doRequest("POST", url)
-    Note over HTTP: http.NewRequest + setAuthHeader
+    U->>CLI: asika pr approve default 42
+    CLI->>CLI: Cobra 解析命令
+    CLI->>HTTP: doRequest POST
     HTTP->>MW: POST /api/v1/repos/default/prs/42/approve
-    Note over MW: 9 层中间件链 -> AuthMiddleware JWT 验证
-    MW->>Route: 路由匹配
-    Route->>Handler: 路由到 approve handler
-    Handler->>Handler: RequirePermission("can_approve") 检查
-    Handler->>Handler: RequireRepoGroupAccess() 检查
-    Handler->>Platform: GitHub/GitLab ApprovePR()
-    Platform-->>Handler: approval 成功
-    Handler->>EB: PublishPR(pr_approved, ...)
-    Handler-->>HTTP: 200 OK {message: "PR approved"}
+    MW->>R: 9 层中间件通过
+    R->>H: 路由到 approve handler
+    H->>H: RequirePermission + RepoGroupAccess
+    H->>P: ApprovePR()
+    P-->>H: 审批成功
+    H->>EB: Publish pr_approved
+    H-->>HTTP: 200 OK
     HTTP-->>CLI: handleWriteResponse
-    CLI->>User: "PR approved successfully"
-    Note over EB: 异步下发事件
-    EB->>WA: Writer Actor 串行化更新
-    WA->>DB: PutPRWithIndex: 更新审批状态
+    CLI->>U: 打印成功消息
+    EB->>WA: 异步串行化写入
+    WA->>DB: 更新 PR 状态
 ```
 
 设计要点：
@@ -900,19 +895,22 @@ func doBatchRequestBytes(cmd *cobra.Command, url string, body []byte) *http.Resp
 
 ```mermaid
 flowchart TD
-    A[handleResponse] --> B[ReadAll body]
-    B --> C{Unmarshal []interface{}}
-    C -->|失败| D{Unmarshal map 对象}
-    D -->|有 error 字段| E[stderr 打印错误]
-    D -->|有 message 字段| F[stdout 打印消息]
-    D -->|有 data 数组| G[遍历 data 打印]
-    D -->|其他对象| H[MarshalIndent 打印]
-    C -->|成功| I{data 为空?}
-    I -->|是| J[打印 emptyMsg]
-    I -->|否| K[遍历打印每个 item]
-    E --> L[返回 nil]
+    A["handleResponse 入口"] --> B["ReadAll 读取 body"]
+    B --> C{"Unmarshal\n为 interface 数组"}
+    C -->|失败| D{"Unmarshal\n为 map 对象"}
+    C -->|成功| I{"data 数组\n为空?"}
+    I -->|是| J["打印 emptyMsg"]
+    I -->|否| K["遍历打印每个 item"]
+    D -->|有 error| E["stderr 打印错误"]
+    D -->|有 message| F["stdout 打印消息"]
+    D -->|有 data| G["遍历 data 数组"]
+    D -->|其他| H["MarshalIndent 打印"]
+    E --> L["返回 nil"]
     F --> L
     J --> L
+    G --> L
+    H --> L
+    K --> L
 ```
 
 这种设计非常灵活，允许服务端返回不同的 JSON 结构而 CLI 都能正确处理。
@@ -969,15 +967,15 @@ func ParseFormat(s string) OutputFormat {
 
 ```mermaid
 flowchart TD
-    A[Output Table] --> B{数据类型}
-    B -->|nil| C[打印 "No data"]
-    B -->|slice/array| D{元素类型}
-    D -->|map| E[outputMapSliceTable]
-    D -->|struct| F[outputStructSliceTable]
-    D -->|简单值| G[逐行打印]
-    B -->|map| H[outputMapTable<br/>key: value 格式]
-    B -->|struct| I[outputStructTable<br/>field: value 格式]
-    B -->|其他| J[默认打印]
+    A["outputTable 入口"] --> B{"数据类型判断"}
+    B -->|nil| C["打印 No data"]
+    B -->|slice/array| D{"元素类型"}
+    D -->|map| E["outputMapSliceTable\n合并 key 做表头"]
+    D -->|struct| F["outputStructSliceTable\nJSON tag 做列名"]
+    D -->|简单值| G["逐行打印"]
+    B -->|map| H["outputMapTable\nkey: value 格式"]
+    B -->|struct| I["outputStructTable\nfield: value 格式"]
+    B -->|其他| J["fmt.Fprintf 默认"]
 ```
 
 - **Map 切片**: 自动收集所有 map 的 key 作为表头，按字母排序。缺失值留空。
@@ -1006,23 +1004,23 @@ func (f *Formatter) outputYAML(data interface{}) error {
 
 ```mermaid
 flowchart TD
-    A["Formatter.Output(data)"] --> B{ParseFormat(format)}
-    B -->|"table"| C["outputTable(data)"]
-    B -->|"json"| D["outputJSON(data)"]
-    B -->|"yaml"| E["outputYAML(data)"]
+    A["Formatter.Output(data)"] --> B{"ParseFormat 解析"}
+    B -->|table| C["outputTable"]
+    B -->|json| D["outputJSON"]
+    B -->|yaml| E["outputYAML"]
 
-    C --> F{reflect.ValueOf(data)}
-    F -->|nil| G["打印 'No data'"]
-    F -->|slice/array| H{元素类型}
-    H -->|map| I["outputMapSliceTable<br/>收集所有 key 作为表头<br/>按字母排序，缺失值留空"]
-    H -->|struct| J["outputStructSliceTable<br/>extractStructFields 取 JSON tag<br/>跳过复杂类型"]
-    H -->|简单值| K["逐行打印值"]
-    F -->|单个 map| L["outputMapTable<br/>key: value 格式"]
-    F -->|单个 struct| M["outputStructTable<br/>FieldName: value 格式"]
+    C --> F{"reflect.ValueOf\ndata 类型判断"}
+    F -->|nil| G["打印 No data"]
+    F -->|slice/array| H{"元素类型"}
+    H -->|map| I["outputMapSliceTable\n收集 key 做表头\n字母排序"]
+    H -->|struct| J["outputStructSliceTable\nJSON tag 做列名"]
+    H -->|简单值| K["逐行打印"]
+    F -->|单个 map| L["outputMapTable\nkey: value"]
+    F -->|单个 struct| M["outputStructTable\nField: value"]
     F -->|其他| N["fmt.Fprintf 默认"]
 
-    D --> O["json.NewEncoder<br/>SetIndent('', '  ')"]
-    E --> P["yaml.NewEncoder<br/>标准 YAML 序列化"]
+    D --> O["json.NewEncoder\n缩进输出"]
+    E --> P["yaml.NewEncoder\n标准序列化"]
 
     O --> Q["os.Stdout"]
     P --> Q
@@ -1223,19 +1221,19 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A[开始安装] --> B[os.Rename 当前 → .old]
-    B --> C{成功?}
-    C -->|否| D[退出]
-    C -->|是| E[copyFile 临时 → 当前]
-    E --> F{成功?}
-    F -->|是| G[chmod 0755]
-    F -->|否| H[os.Rename .old → 当前<br/>恢复备份]
-    G --> I[安装成功]
-    H --> J[退出]
-    I --> K[打印 "update complete"]
-    K --> L{--restart?}
-    L -->|是| M[syscall.Exec 原地重启]
-    L -->|否| N[exit 0]
+    A["开始安装"] --> B["os.Rename 当前为 .old"]
+    B --> C{"Rename 成功?"}
+    C -->|否| D["退出"]
+    C -->|是| E["copyFile 临时文件到当前位置"]
+    E --> F{"copy 成功?"}
+    F -->|是| G["chmod 0755"]
+    F -->|否| H["os.Rename .old 恢复\n还原备份"]
+    G --> I["安装成功"]
+    H --> J["退出"]
+    I --> K["打印 update complete"]
+    K --> L{"使用了 --restart?"}
+    L -->|是| M["syscall.Exec 原地重启"]
+    L -->|否| N["exit 0 退出"]
 ```
 
 ### 7.9 回滚机制

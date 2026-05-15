@@ -324,26 +324,27 @@ flowchart TD
 ```mermaid
 graph TD
     REQ["HTTP 请求到达"] --> SKIP{"路径前缀匹配\n/api/v1/auth /api/v1/wizard\n/login /wizard /health？"}
-    SKIP -->|"是"| PASS["✅ 跳过认证\n直接放行"]
+    SKIP -->|"是"| PASS["跳过认证\n直接放行"]
     SKIP -->|"否"| EXTRACT["提取 Token\n(Authorization 头 / Cookie)"]
     EXTRACT --> JWT{"JWT 存在\n且 ValidateJWT 成功？"}
 
-    JWT -->|"✅ JWT 有效"| JWT_SET["设置 Context:\nusername / role / claims"]
-    JWT_SET --> DONE["✅ 放行请求"]
+    JWT -->|"有效"| JWT_SET["设置 Context:\nusername / role / claims"]
+    JWT_SET --> DONE["放行请求"]
 
-    JWT -->|"❌"| APIKEY{"X-API-Key 头存在？"}
-    APIKEY -->|"是"| APIVAL["遍历 api_keys bucket\nbcrypt 比对"]
+    JWT -->|"无效"| APIKEY{"X-API-Key 头存在？"}
+
+    APIKEY -->|"存在"| APIVAL["遍历 api_keys bucket\nbcrypt 比对"]
     APIVAL --> APIMATCH{"匹配成功？"}
-    APIMATCH -->|"✅"| API_SET["设置 Context:\nusername=apikey:<Name>\nrole / api_key_id\nallowed_repo_groups\nallowed_repos"]
+    APIMATCH -->|"成功"| API_SET["设置 Context:\nusername=apikey:<Name>\nrole / api_key_id\nallowed_repo_groups\nallowed_repos"]
     API_SET --> UPDATE_LU["更新 LastUsedAt"]
     UPDATE_LU --> DONE
-    APIMATCH -->|"❌"| FAIL
+    APIMATCH -->|"失败"| PATH_CHECK
 
-    APIKEY -->|"否"| FAIL{"路径以 /api/ 开头？"}
-    FAIL -->|"是"| A["返回 401 JSON\n{error, code}"]
-    FAIL -->|"否"| B["重定向 /login"]
+    APIKEY -->|"不存在"| PATH_CHECK{"路径以 /api/ 开头？"}
+    PATH_CHECK -->|"是"| A["返回 401 JSON\n{error, code}"]
+    PATH_CHECK -->|"否"| B["重定向 /login"]
 
-    subgraph 指纹层（可选，不阻断）
+    subgraph 指纹层["指纹层（可选，不阻断）"]
         F1["FingerprintMiddleware"] --> F2{"enabled？"}
         F2 -->|"否"| F_SKIP["跳过"]
         F2 -->|"是"| F3{"X-Fingerprint-Token\n或 Authorization: Fingerprint？"}
@@ -1355,40 +1356,40 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    subgraph 创建阶段
-        C1["用户已 JWT 认证"] --> C2["POST /auth/temp-token<br/>body: {duration, permissions}"]
-        C2 --> C3["验证 duration 范围<br/>1m ≤ duration ≤ 24h"]
-        C3 --> C4["验证 permissions key<br/>必须为 7 种权限之一"]
-        C4 --> C5["GenerateTempToken(username, role, duration, permissions)"]
-        C5 --> C6["构造 claims:<br/>username, role, exp, iat,<br/>temp: true,<br/>permissions: {...}"]
-        C6 --> C7["HS256 签名（同 JWT 密钥）"]
+    subgraph 创建阶段["创建阶段"]
+        C1["用户已 JWT 认证"] --> C2["POST /auth/temp-token\nbody: duration + permissions"]
+        C2 --> C3["验证 duration 范围\n1m ≤ duration ≤ 24h"]
+        C3 --> C4["验证 permissions key\n必须为 7 种权限之一"]
+        C4 --> C5["GenerateTempToken\n(username, role, duration, permissions)"]
+        C5 --> C6["构造 claims:\nusername, role, exp, iat,\ntemp: true,\npermissions 映射"]
+        C6 --> C7["HS256 签名\n同 JWT 密钥"]
         C7 --> C8["返回临时令牌"]
     end
 
-    subgraph 使用阶段
-        U1["客户端获取临时令牌"] --> U2["使用标准 JWT 方式传递<br/>Authorization: Bearer <temp_token>"]
-        U2 --> U3["AuthMiddleware 认证<br/>（同标准 JWT 流程）"]
-    end
-
-    subgraph 验证阶段（RequirePermission 中）
-        V1["RequirePermission(field)"] --> V2{"role == admin？"}
-        V2 -->|"是"| V_OK["✅ 通过"]
-        V2 -->|"否"| V3{"is apikey？"}
-        V3 -->|"是"| V_API["API Key 权限检查"]
-        V3 -->|"否"| V4{"claims.temp == true？"}
-        V4 -->|"否"| V_DB["DB 用户权限检查"]
-        V4 -->|"是"| V5["GetTempPermissions(claims)<br/>提取 permissions map"]
-        V5 --> V6{"permissions[field]<br/>== true？"}
-        V6 -->|"是"| V_OK
-        V6 -->|"否"| V_DENY["❌ 403"]
-    end
-
-    subgraph 过期
-        E1["duration 到期"] --> E2["JWT 的 exp 声明过期"]
-        E2 --> E3["ValidateJWT 返回过期错误"]
-    end
-
     C8 --> U1
+
+    subgraph 使用阶段["使用阶段"]
+        U1["客户端获取临时令牌"] --> U2["Authorization: Bearer\ntemp_token 传递"]
+        U2 --> U3["AuthMiddleware 认证\n同标准 JWT 流程"]
+    end
+
+    subgraph 验证阶段["验证阶段 RequirePermission"]
+        V1["RequirePermission(field)"] --> V2{"role == admin?"}
+        V2 -->|是| V_OK["通过"]
+        V2 -->|否| V3{"is apikey?"}
+        V3 -->|是| V_API["API Key 权限检查"]
+        V3 -->|否| V4{"claims.temp\n== true?"}
+        V4 -->|否| V_DB["DB 用户权限检查"]
+        V4 -->|是| V5["GetTempPermissions(claims)\n提取 permissions map"]
+        V5 --> V6{"permissions[field]\n== true?"}
+        V6 -->|是| V_OK
+        V6 -->|否| V_DENY["403 拒绝"]
+    end
+
+    subgraph 过期阶段["过期阶段"]
+        E1["duration 到期"] --> E2["JWT exp 声明过期"]
+        E2 --> E3["ValidateJWT\n返回过期错误"]
+    end
 ```
 
 ### 临时令牌的 Claims 结构

@@ -51,36 +51,36 @@ config.Load 失败 → server.NewServer(nil, nil) → 提供 WebUI 引导页面 
 
 ```mermaid
 flowchart TD
-    A[config.Load(path)] --> B[os.ReadFile 读取文件]
-    B --> C{错误?}
-    C -->|文件不存在/权限错误| D[返回错误<br/>调用者进入初始模式]
-    C -->|成功| E[创建 Config 结构体<br/>并设置所有默认值]
+    A["config.Load(path)"] --> B["os.ReadFile 读取文件"]
+    B --> C{"错误?"}
+    C -->|文件不存在/权限错误| D["返回错误\n调用者进入初始模式"]
+    C -->|成功| E["创建 Config 结构体\n并设置所有默认值"]
     
-    subgraph 默认值 [默认值注入]
-        E --> F[Server: 8080/release/30s 超时]
-        E --> G[MergeQueue: 1 批准/需 CI]
-        E --> H[Stale: 21 天/6h 间隔/stale 标签]
-        E --> I[WorkerPool: 2-8 工作线程]
+    subgraph 默认值["默认值注入"]
+        E --> F["Server: 8080/release/30s 超时"]
+        E --> G["MergeQueue: 1 批准/需 CI"]
+        E --> H["Stale: 21 天/6h 间隔/stale 标签"]
+        E --> I["WorkerPool: 2-8 工作线程"]
     end
     
-    F --> J[toml.Unmarshal 覆盖默认值]
+    F --> J["toml.Unmarshal 覆盖默认值"]
     G --> J
     H --> J
     I --> J
-    J --> K[环境变量覆盖令牌]
+    J --> K["环境变量覆盖令牌"]
     
-    K --> L{cfg.QuietHours.Enabled?}
-    L -->|是| M[设置默认值: 22:00-08:00]
-    L -->|否| N[跳过]
+    K --> L{"cfg.QuietHours.Enabled?"}
+    L -->|是| M["设置默认值: 22:00-08:00"]
+    L -->|否| N["跳过"]
     M --> N
     
-    N --> O[validate 验证]
-    O --> P{验证通过?}
-    P -->|否| Q[返回具体错误]
-    P -->|是| R[crypto.DecryptTokensInConfig]
-    R --> S[config.Store 原子替换]
-    S --> T[设置 ConfigPath 全局变量]
-    T --> U[返回 cfg]
+    N --> O["validate 验证"]
+    O --> P{"验证通过?"}
+    P -->|否| Q["返回具体错误"]
+    P -->|是| R["crypto.DecryptTokensInConfig"]
+    R --> S["config.Store 原子替换"]
+    S --> T["设置 ConfigPath 全局变量"]
+    T --> U["返回 cfg"]
     
     style O fill:#38a169,color:#fff
     style S fill:#3182ce,color:#fff
@@ -1070,22 +1070,22 @@ func ReloadConfigAfterUpdate(cfg *models.Config, clients map[platforms.PlatformT
 
 ```mermaid
 flowchart TD
-    A[配置更新] --> B[config.SaveToFile<br/>写入磁盘]
-    B --> C[ReloadConfigAfterUpdate]
-    C --> D[config.Load 重新加载]
-    D --> E[config.Store 原子替换]
-    E --> F[InitNotifiers 重新初始化]
+    A["配置更新"] --> B["config.SaveToFile\n写入磁盘"]
+    B --> C["ReloadConfigAfterUpdate"]
+    C --> D["config.Load 重新加载"]
+    D --> E["config.Store 原子替换"]
+    E --> F["InitNotifiers 重新初始化"]
     
-    F --> G{WorkerPool 变更?}
-    G -->|是| H[OnWorkerPoolConfigReload 回调]
-    H --> I[EventConsumer.UpdateWorkerPoolConfig]
+    F --> G{"WorkerPool 变更?"}
+    G -->|是| H["OnWorkerPoolConfigReload 回调"]
+    H --> I["EventConsumer.UpdateWorkerPoolConfig"]
     
-    G -->|否| J{Proc 配置变更?}
-    J -->|是| K[OnProcsReload 回调]
-    K --> L[runtime.GOMAXPROCS 更新]
+    G -->|否| J{"Proc 配置变更?"}
+    J -->|是| K["OnProcsReload 回调"]
+    K --> L["runtime.GOMAXPROCS 更新"]
     
-    G -->|否| M[其他配置]
-    M --> N[工作线程下次读取 Current()<br/>自动生效]
+    G -->|否| M["其他配置"]
+    M --> N["工作线程下次读取 Current()\n自动生效"]
 ```
 
 注意：Worker Pool 和 GOMAXPROCS 的回调是在 `Bootstrap()` 步骤 10 中注册的，通过 `handlers` 包中的函数指针模式实现解耦。
