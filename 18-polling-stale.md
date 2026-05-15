@@ -1,8 +1,12 @@
-# 轮询与陈旧 PR 管理
+# Polling & Stale PR Management
 
-## Poller — 轮询器
+The polling and stale management systems work together to keep the local PR state synchronized with remote platforms and to automatically manage PRs that have gone inactive.
 
-### 1. 架构
+## Poller: Periodic State Synchronization
+
+The poller (`daemon/polling/poller.go`) periodically fetches the latest PR state from all configured platforms and publishes events for any state changes. It uses a configurable polling interval (default: 30 seconds).
+
+### Poller Structure
 
 ```go
 type Poller struct {
@@ -14,201 +18,419 @@ type Poller struct {
 }
 ```
 
-| 字段 | 说明 |
-|------|------|
-| `cfg` | 全局配置，含轮询间隔 |
-| `clients` | 各平台客户端 (GitHub/GitLab/Gitea) |
-| `forcePoll` | 强制轮询标记表，按 repo group 索引 |
-| `stop` | 停止信号通道 |
+The `forcePoll` map enables selective polling for specific repo groups, even when the system is running in webhook mode. This is useful as a fallback when webhook health checks fail.
 
-**轮询间隔**: 从 `cfg.Events.PollingInterval` 读取，默认 30 秒。
+### Multi-Platform vs Single-Platform Mode
 
-### 2. 状态对比与事件发布
+The poller supports two modes, determined by the `repo_groups[].mode` field:
 
-```mermaid
-flowchart TD
-    A[pollOnce/pollForced] --> B[遍历 RepoGroups]
-    B --> C[根据模式选择平台]
-    C --> D[ListPRs 拉取最新 PR]
-    D --> E[遍历每个 PR]
-    E --> F[构建 key = repoGroup#platform#prNumber]
-    F --> G[db.Get 查询本地状态]
-    G --> H{本地存在?}
-    H -- 否 --> I[新 PR → 发布 EventPROpened]
-    H -- 是 --> J[对比 State 变化]
-    J --> K{状态变更?}
-    K -- open --> L[发布 EventPROpened]
-    K -- closed --> M[发布 EventPRClosed]
-    K -- merged --> N[发布 EventPRMerged]
-    I --> O[保存到 bbolt]
-    L --> O
-    M --> O
-    N --> O
-    O --> P[批量写入完成]
-```
-
-**状态变更检测**:
-- 新 PR（本地不存在）：直接发布 `EventPROpened`
-- 已存在 PR：对比 `existing.State != pr.State`
-  - `open` → `open`/`closed`/`merged`
-  - merged 判定：`pr.State == "closed" && !pr.MergedAt.IsZero()` → 重写为 `"merged"`
-- 本地字段保留：`IsApproved`、`SpamFlag`、`CreatedAt`
-
-**模式支持**:
-
-| 模式 | 行为 |
-|------|------|
-| `single` | 仅轮询 `MirrorPlatform` 指定的单一平台 |
-| `multi`（默认） | 依次轮询所有已配置的平台 (GitHub/GitLab/Gitea) |
-
-### 3. 强制轮询
+| Mode | Description |
+|------|-------------|
+| `"multi"` (default) | Polls all configured platforms for that repo group (GitHub, GitLab, Gitea) |
+| `"single"` | Polls only the `MirrorPlatform`, using it as the single source of truth |
 
 ```go
-func (p *Poller) SetForcePoll(repoGroup string, enabled bool)
-func (p *Poller) IsForcePoll(repoGroup string) bool
+func (p *Poller) pollRepoGroup(rg models.RepoGroupConfig) (success, failed int) {
+    mode := rg.Mode
+    if mode == "" {
+        mode = "multi"
+    }
+    if mode == "single" && rg.MirrorPlatform != "" {
+        // Poll only the mirror platform
+        ...
+        return
+    }
+    // Multi mode: poll all configured platforms
+    for _, pinfo := range []struct{...} {
+        {PlatformGitHub, rg.GitHub},
+        {PlatformGitLab, rg.GitLab},
+        {PlatformGitea, rg.Gitea},
+    } {
+        ...
+    }
+}
 ```
 
-**用途**: 当 webhook 健康检查失败时，系统降级为强制轮询模式：
+### State Change Detection
+
+For each PR fetched from the platform API, the poller compares it against the stored record in bbolt. When a state change is detected, an event is published to the event bus:
+
+| Previous State | New State | Event Published |
+|---------------|-----------|-----------------|
+| any → `"open"` | PR opened | `EventPROpened` |
+| any → `"closed"` | PR closed | `EventPRClosed` |
+| any → `"merged"` | PR merged | `EventPRMerged` |
+| (new PR) | First seen | `EventPROpened` |
+
+```go
+if data != nil {
+    var existing models.PRRecord
+    if err := json.Unmarshal(data, &existing); err == nil {
+        if existing.State != pr.State {
+            switch pr.State {
+            case "open":
+                events.PublishPR(events.EventPROpened, ...)
+            case "closed":
+                events.PublishPR(events.EventPRClosed, ...)
+            case "merged":
+                events.PublishPR(events.EventPRMerged, ...)
+            }
+        }
+        // Preserve local-only fields
+        pr.IsApproved = existing.IsApproved
+        pr.SpamFlag = existing.SpamFlag
+    }
+} else {
+    // New PR — first time seen
+    events.PublishPR(events.EventPROpened, ...)
+}
+```
+
+Local-only fields (`IsApproved`, `SpamFlag`, `CreatedAt`) are preserved from the stored record to prevent the poller from overwriting them with platform data.
+
+### Normal vs Forced Polling
+
+The poller can run in two modes:
 
 ```mermaid
 flowchart LR
-    A[Webhook 健康检查] --> B{检查通过?}
-    B -- 是 --> C[Start 正常轮询]
-    B -- 否 --> D[StartForced 仅轮询 forcePoll 组]
-    D --> E[遍历 forcePoll 中 enabled 的组]
-    E --> F[每个组 pollRepoGroup]
+    subgraph "Normal polling"
+        A[Poll ticker] --> B[Iterate all repo groups]
+        B --> C[Check mode]
+        C -->|multi| D[Poll GitHub]
+        C -->|multi| E[Poll GitLab]
+        C -->|multi| F[Poll Gitea]
+        C -->|single| G[Poll mirror platform only]
+        D --> H[Compare state vs bbolt]
+        E --> H
+        F --> H
+        G --> H
+        H -->|State changed| I[Publish event]
+        H -->|Same state| J[Skip]
+    end
+
+    subgraph "Forced polling"
+        K[Force poll ticker] --> L[Iterate forcePoll map]
+        L --> M[Poll only force-enabled groups]
+        M --> N[Same state comparison]
+        N --> O[Publish events if changed]
+    end
 ```
 
-- `Start()`: 轮询所有仓库组
-- `StartForced()`: 仅轮询 `forcePoll` 标记为 `true` 的组（webhook 降级回退）
+**Normal polling** (`Start()`): Polls all repo groups continuously. Used when webhooks are not configured or as the primary synchronization mechanism.
 
-## Stale — 陈旧 PR 管理
-
-### 1. 配置
+**Forced polling** (`StartForced()`): Only polls repo groups that have `forcePoll` enabled. Used as a fallback when the webhook health check detects that webhooks are not arriving. The `SetForcePoll()` method enables/disables this per group:
 
 ```go
-type StaleConfig struct {
-    Enabled         bool     // 开关
-    DaysUntilStale  int      // 无活动多少天后标记陈旧（默认 21）
-    DaysUntilClose  int      // 标记后再过多少天自动关闭
-    StaleLabel      string   // 陈旧标签名（默认 "stale"）
-    ExemptLabels    []string // 豁免标签列表
-    SkipDraftPRs    bool     // 跳过草稿 PR
-    RemoveOnActivity bool    // 有新活动时移除陈旧标签
-    NotifyOnStale   bool     // 标记时发送通知
-    CommentOnStale  string   // 陈旧注释模板
-    CommentOnClose  string   // 关闭注释（默认 "Automatically closed due to inactivity."）
+func (p *Poller) SetForcePoll(repoGroup string, enabled bool) {
+    p.forcePollMu.Lock()
+    defer p.forcePollMu.Unlock()
+    p.forcePoll[repoGroup] = enabled
 }
 ```
 
-| 字段 | 默认值 | 说明 |
-|------|--------|------|
-| `DaysUntilStale` | 21 | 无活动天数阈值 |
-| `DaysUntilClose` | - | stale 后再经此天数关闭（0 表示从不自动关闭） |
-| `StaleLabel` | `"stale"` | 标签名 |
-| `ExemptLabels` | `[]` | 有此标签的 PR 跳过陈旧处理 |
-| `SkipDraftPRs` | `false` | 跳过 Draft/WIP PR |
+### Merged PR Detection
 
-### 2. 处理流程
-
-```mermaid
-flowchart TD
-    A[CheckAllGroups] --> B{Stale.Enabled?}
-    B -- 否 --> Z[跳过]
-    B -- 是 --> C[遍历仓库组]
-    C --> D[遍历平台的 open PR]
-    D --> E[processPR]
-    E --> F{SkipDraftPRs && IsDraft?}
-    F -- 是 --> G[跳过]
-    F -- 否 --> H{存在 ExemptLabels?}
-    H -- 是 --> G
-    H -- 否 --> I[计算 inactivityDays]
-    I --> J[计算 hasStaleLabel]
-    J --> K{!hasStaleLabel && days >= DaysUntilStale?}
-    K -- 是 --> L[markStale]
-    K -- 否 --> M{hasStaleLabel && DaysUntilClose > 0?}
-    M -- 是 --> N{days >= DaysUntilStale + DaysUntilClose?}
-    N -- 是 --> O[autoClose]
-    N -- 否 --> G
-    M -- 否 --> G
-
-    subgraph markStale
-        L --> L1[ensureLabelExists]
-        L1 --> L2[AddLabel(stale)]
-        L2 --> L3[renderComment 模板渲染]
-        L3 --> L4[CommentPR]
-        L4 --> L5[NotifyOnStale? → 通知]
-        L5 --> L6[发布 EventPRLabeled]
-    end
-
-    subgraph autoClose
-        O --> O1[ClosePR]
-        O1 --> O2[CommentPR 关闭注释]
-        O2 --> O3[发送通知]
-        O3 --> O4[发布 EventPRClosed]
-    end
-```
-
-**跳过条件判断顺序**:
-1. `SkipDraftPRs && pr.IsDraft` → 跳过
-2. 任意 `ExemptLabels` 存在 → 跳过
-3. `hasStaleLabel && days >= DaysUntilStale + DaysUntilClose` → 自动关闭
-4. `!hasStaleLabel && days >= DaysUntilStale` → 标记陈旧
-
-**`analyzePR` 返回的 StaleAction 类型**:
-
-| Type | 条件 | 说明 |
-|------|------|------|
-| `skip` | Draft 或 Exempt | 跳过处理 |
-| `mark` | 无 stale 标签且超过 DaysUntilStale | 需要标记陈旧 |
-| `close` | 有 stale 标签且超过 DaysUntilStale+DaysUntilClose | 需要关闭 |
-| `""` | 其他 | 无需操作 |
-
-### 3. 活动处理
+A PR with state `"closed"` and a non-zero `MergedAt` timestamp is normalized to state `"merged"`:
 
 ```go
-func (m *Manager) HandleActivity(pr *models.PRRecord, repoGroup string)
+if pr.State == "closed" && !pr.MergedAt.IsZero() {
+    pr.State = "merged"
+}
 ```
 
-当 PR 有新活动（如新评论、新提交）时调用：
+This ensures the event bus consumers see a consistent `"merged"` state regardless of how the platform API represents merged PRs.
+
+---
+
+## Stale PR Manager
+
+The stale manager (`daemon/stale/stale.go`) automatically marks and closes PRs that have been inactive for too long. It follows a two-phase process: mark as stale, then close if still inactive.
+
+### Configuration Parameters
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Enable stale management |
+| `days_until_stale` | int | `21` | Days of inactivity before marking stale |
+| `days_until_close` | int | `0` | Days after stale marking before closing (0 = never) |
+| `stale_label` | string | `"stale"` | Label name for stale PRs |
+| `exempt_labels` | []string | `[]` | PRs with these labels are never marked stale |
+| `skip_draft_prs` | bool | `false` | Skip draft PRs |
+| `remove_on_activity` | bool | `true` | Remove stale label when activity occurs |
+| `notify_on_stale` | bool | `false` | Send notification when PR is marked stale |
+| `comment_on_stale` | string | `"This PR has been marked as stale due to {{.Days}} days of inactivity."` | Template for stale comment |
+| `comment_on_close` | string | `"Automatically closed due to inactivity."` | Comment when closing stale PR |
+
+### Two-Phase Stale Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: PR opened/updated
+    Active --> Stale: days_until_stale exceeded
+    Stale --> Active: New activity (remove_on_activity)
+    Stale --> Closing: days_until_close exceeded
+    Closing --> Closed: Auto-close
+    Closed --> [*]
+
+    note right of Active
+        PR has recent activity,
+        no stale label
+    end note
+
+    note right of Stale
+        PR has stale label,
+        comment posted
+    end note
+
+    note right of Closing
+        Inactive for
+        days_until_stale + days_until_close
+    end note
+```
+
+### CheckAllGroups and CheckRepoGroup
+
+The entry point is `CheckAllGroups()`, which iterates all configured repo groups and calls `CheckRepoGroup()` for each:
+
+```go
+func (m *Manager) CheckAllGroups() {
+    if !m.cfg.Stale.Enabled {
+        return
+    }
+    groups := config.GetRepoGroups(m.cfg)
+    for _, group := range groups {
+        m.CheckRepoGroup(&group)
+    }
+}
+```
+
+For each repo group, the manager:
+1. Gets the platform clients for that group
+2. Lists all open PRs via `client.ListPRs(ctx, owner, repo, "open")`
+3. Processes each PR through `processPR()` or `analyzePR()` (dry run)
+
+### The ProcessPR Pipeline
+
+`processPR()` implements the core stale logic:
+
+```go
+func (m *Manager) processPR(client, group, owner, repo string, pr *models.PRRecord, cfg *models.StaleConfig) {
+    // Skip draft PRs if configured
+    if cfg.SkipDraftPRs && pr.IsDraft { return }
+
+    // Skip PRs with exempt labels
+    for _, exempt := range cfg.ExemptLabels {
+        if hasLabel(pr.Labels, exempt) { return }
+    }
+
+    daysInactive := inactivityDays(pr.UpdatedAt)
+    hasStaleLabel := hasLabel(pr.Labels, cfg.StaleLabel)
+
+    if !hasStaleLabel && daysInactive >= cfg.DaysUntilStale {
+        // Phase 1: Mark as stale
+        m.markStale(...)
+    } else if hasStaleLabel && cfg.DaysUntilClose > 0 {
+        if daysInactive >= cfg.DaysUntilStale + cfg.DaysUntilClose {
+            // Phase 2: Close
+            m.autoClose(...)
+        }
+    }
+}
+```
 
 ```mermaid
 flowchart TD
-    A[HandleActivity] --> B{Enabled && RemoveOnActivity?}
-    B -- 否 --> Z[跳过]
-    B -- 是 --> C{PR 有 stale 标签?}
-    C -- 否 --> Z
-    C -- 是 --> D[查找仓库组]
-    D --> E[遍历平台]
-    E --> F[RemoveLabel 移除 stale 标签]
-    F --> G[日志记录]
+    A[List open PRs] --> B[For each PR]
+    B --> C{SkipDraftPRs?}
+    C -->|Yes, is draft| D[Skip]
+    C -->|No| E{Has exempt label?}
+    E -->|Yes| D
+    E -->|No| F[Compute inactivity days]
+    F --> G{Has stale label?}
+    G -->|No| H{Days ≥ DaysUntilStale?}
+    H -->|Yes| I[markStale: add label + comment]
+    H -->|No| D
+    G -->|Yes| J{DaysUntilClose > 0?}
+    J -->|No| D
+    J -->|Yes| K{Days ≥ Stale + Close?}
+    K -->|Yes| L[autoClose: close PR + comment]
+    K -->|No| D
 ```
 
-### 4. 模板引擎
+### Marking a PR as Stale (Phase 1)
 
-使用 Go 标准库 `text/template`：
+`markStale()` performs several actions:
+
+1. **Ensure the label exists** on the platform (create if needed)
+2. **Add the stale label** to the PR
+3. **Render and post a comment** using the configured template
+4. **Send a notification** if `NotifyOnStale` is enabled
+5. **Publish `EventPRLabeled`** on the event bus
+
+```go
+func (m *Manager) markStale(client, group, owner, repo string, pr *models.PRRecord) {
+    // 1. Ensure label exists
+    ensureLabelExists(ctx, client, owner, repo, labelBase)
+
+    // 2. Add label
+    client.AddLabel(ctx, owner, repo, pr.PRNumber, labelBase, "cccccc")
+
+    // 3. Render and post comment
+    commentBody := cfg.CommentOnStale
+    data := commentData{Days: daysInactive, CloseIn: closeIn, ExemptLabel: exemptLabel}
+    rendered, _ := renderComment(commentBody, data)
+    client.CommentPR(ctx, owner, repo, pr.PRNumber, rendered)
+
+    // 4. Send notification
+    if cfg.NotifyOnStale {
+        m.sendNotification(...)
+    }
+
+    // 5. Publish event
+    events.PublishPR(events.EventPRLabeled, group.Name, "", pr, "stale")
+}
+```
+
+### Closing a Stale PR (Phase 2)
+
+`autoClose()` handles the final phase:
+
+```go
+func (m *Manager) autoClose(client, group, owner, repo string, pr *models.PRRecord) {
+    client.ClosePR(ctx, owner, repo, pr.PRNumber)
+    client.CommentPR(ctx, owner, repo, pr.PRNumber, commentBody)
+    m.sendNotification(...)
+    events.PublishPR(events.EventPRClosed, ...)
+}
+```
+
+### Template Engine
+
+The stale comment uses Go's `text/template` with a `commentData` struct:
 
 ```go
 type commentData struct {
-    Days        int    // 无活动天数
-    CloseIn     string // 距离自动关闭剩余天数 ("N days" / "never")
-    ExemptLabel string // 第一个豁免标签名
+    Days        int
+    CloseIn     string    // "5 days" or "never"
+    ExemptLabel string    // First exempt label for reference
 }
 ```
 
-**模板数据填充**：
+The default template is:
+```
+This PR has been marked as stale due to {{.Days}} days of inactivity.
+```
 
-| 变量 | 来源 | 示例 |
-|------|------|------|
-| `{{.Days}}` | `inactivityDays(pr.UpdatedAt)` | 21 |
-| `{{.CloseIn}}` | `DaysUntilClose - (days - DaysUntilStale)` | "5 days" / "never" |
-| `{{.ExemptLabel}}` | `cfg.ExemptLabels[0]` | "keep" |
+Custom templates can reference all three fields and use standard Go template syntax. The `renderComment()` function in `template.go` parses and executes the template:
 
-**默认模板**:
+```go
+func renderComment(tmpl string, data commentData) (string, error) {
+    t, err := template.New("comment").Parse(tmpl)
+    if err != nil { return "", fmt.Errorf("failed to parse template: %w", err) }
+    var buf bytes.Buffer
+    if err := t.Execute(&buf, data); err != nil {
+        return "", fmt.Errorf("failed to render template: %w", err)
+    }
+    return buf.String(), nil
+}
+```
 
-| 场景 | 默认内容 |
-|------|----------|
-| 标记陈旧 | `"This PR has been marked as stale due to {{.Days}} days of inactivity."` |
-| 关闭 | `"Automatically closed due to inactivity."` |
+### HandleActivity: Removing Stale Label on New Activity
 
-通过 `CommentOnStale` 和 `CommentOnClose` 配置可覆盖默认模板。
+When a new event arrives for a PR (e.g., a comment or new commit), `HandleActivity()` checks if the PR has the stale label. If `RemoveOnActivity` is enabled and the label is present, it removes the label, effectively resetting the stale lifecycle:
+
+```go
+func (m *Manager) HandleActivity(pr *models.PRRecord, repoGroup string) {
+    if !cfg.Enabled || !cfg.RemoveOnActivity { return }
+    if !hasLabel(pr.Labels, labelBase) { return }
+    // Find the repo group and remove the label
+    m.removeStaleLabel(pr, &group, labelBase)
+}
+```
+
+This is critical for the two-phase model: a PR that gets new activity after being marked stale returns to the active state, preventing premature closing of legitimate PRs that simply received attention late.
+
+### Dry Run Mode
+
+`CheckRepoGroupDryRun()` provides a no-action inspect mode. It analyzes PRs and returns `StaleAction` structs describing what would happen, without actually modifying anything:
+
+```go
+type StaleAction struct {
+    Type     string // "mark" | "close" | "skip"
+    Platform string
+    Repo     string
+    PRNumber int
+    PRTitle  string
+    Reason   string
+}
+```
+
+### Notification Channels
+
+The stale manager supports multiple notification backends for stale events:
+
+| Channel | Notifier Type |
+|---------|---------------|
+| SMTP Email | `smtp` |
+| WeCom | `wecom` |
+| GitHub @mention | `github_at` |
+| GitLab @mention | `gitlab_at` |
+| Gitea @mention | `gitea_at` |
+| Telegram | `telegram` |
+| Feishu | `feishu` |
+| DingTalk | `dingtalk` |
+
+Each notification carries a title prefixed with the repo group name (e.g., `[myorg] PR Marked Stale`).
+
+## Complete Polling + Stale Flow
+
+```mermaid
+sequenceDiagram
+    participant T as Ticker
+    participant P as Poller
+    participant DB as bbolt
+    participant EB as Event Bus
+    participant C as Consumer
+    participant S as Stale Manager
+    participant API as Platform API
+
+    loop Every polling interval
+        T->>P: pollOnce()
+        P->>API: ListPRs(owner, repo, "all")
+        API-->>P: []PRRecord
+        P->>DB: Compare with stored state
+        alt State changed
+            P->>EB: Publish state change event
+            EB->>C: Deliver event
+            C->>C: Handle event (label, review, etc.)
+        end
+        P->>DB: Store/update PR records
+    end
+
+    loop Every stale check interval
+        T->>S: CheckAllGroups()
+        S->>API: ListPRs(owner, repo, "open")
+        API-->>S: []PRRecord
+        S->>S: processPR for each
+        alt Stale detected
+            S->>API: AddLabel(stale)
+            S->>API: CommentPR(template)
+            S->>EB: Publish EventPRLabeled
+        end
+        alt Close ready
+            S->>API: ClosePR()
+            S->>API: CommentPR()
+            S->>EB: Publish EventPRClosed
+        end
+    end
+
+    Note over P,DB: Forced polling fallback available<br/>when webhook health check fails
+```
+
+## Edge Cases
+
+- **Draft PRs**: When `SkipDraftPRs` is true, draft PRs are completely ignored by the stale manager. This is useful for work-in-progress PRs that may legitimately remain open for extended periods.
+- **Zero DaysUntilClose**: Setting `DaysUntilClose = 0` means PRs will be marked stale but never automatically closed. This gives a gentle nudge without the risk of automated closure.
+- **Exempt labels**: PRs with certain labels (e.g., "security", "blocked", "do-not-merge") can be excluded from stale processing entirely.
+- **Rapid state changes**: The poller preserves local-only fields when updating from platform data, preventing overwrites of `SpamFlag` or `IsApproved`.
