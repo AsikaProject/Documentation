@@ -98,6 +98,32 @@ ASIKA_TOKEN 环境变量
 
 `GetServer()` 函数逻辑类似，但有一个特殊行为：当 `--server` 标志的值与默认值 `http://localhost:8080` 相同时会被忽略，这样做是为了允许环境变量覆盖显式提供的默认值。
 
+### Token 解析优先级序列图
+
+```mermaid
+sequenceDiagram
+    participant Cmd as Cobra Command
+    participant GetToken as GetToken()
+    participant Flag as --token flag
+    participant Env as ASIKA_TOKEN env
+    participant File as ~/.config/asika/config.json
+
+    Cmd->>GetToken: 发起请求需要认证
+    GetToken->>Flag: 检查 --token 标志
+    Flag-->>GetToken: 有值? → 直接返回（最高优先级）
+    Flag-->>GetToken: 空字符串
+    GetToken->>Env: 检查 ASIKA_TOKEN 环境变量
+    Env-->>GetToken: 有值? → 返回
+    Env-->>GetToken: 空
+    GetToken->>File: 读取 JSON 配置文件
+    File-->>GetToken: 有 token 字段? → 返回
+    File-->>GetToken: 文件不存在或解析失败 → 返回空
+    GetToken-->>Cmd: token 字符串（可能为空）
+    Note over Cmd: token 为空 → 无认证请求
+    Note over Cmd: token 以 ak_ 开头 → API Key 认证
+    Note over Cmd: 其他 → Bearer JWT 认证
+```
+
 ### 认证选择流程图
 
 ```mermaid
@@ -405,17 +431,50 @@ asika pr spam default 42 --undo
 
 **所需权限**: viewer+
 
-#### 批量操作
+#### pr approve 完整请求过程
 
-三个批量操作命令使用 `doBatchRequestBytes` 辅助函数：
+`asika pr approve default 42` 的详细调用链路：
 
-- **`pr batch-approve`**: `asika pr batch-approve default "42,43,44"` → POST `/api/v1/repos/<group>/prs/batch/approve`
-- **`pr batch-close`**: `asika pr batch-close default "42,43,44"` → POST `/api/v1/repos/<group>/prs/batch/close`
-- **`pr batch-label`**: `asika pr batch-label default "42,43,44" --label wip --color ff0000`
+```mermaid
+sequenceDiagram
+    participant User as 用户终端
+    participant CLI as asika CLI
+    participant HTTP as net/http Client
+    participant MW as asikad 中间件链
+    participant Route as Gin 路由
+    participant Handler as handlers/pr/approve.go
+    participant Platform as GitHub API
+    participant EB as Event Bus
+    participant WA as Writer Actor
+    participant DB as bbolt
 
-PR ID 列表以逗号分隔的字符串形式传入，在命令内部通过 `strings.Split` 分割。
+    User->>CLI: asika pr approve default 42
+    CLI->>CLI: Cobra 解析 -> prApproveCmd.Run
+    Note over CLI: fmt.Sprintf(".../repos/%s/prs/%s/approve", "default", "42")
+    CLI->>HTTP: doRequest("POST", url)
+    Note over HTTP: http.NewRequest + setAuthHeader
+    HTTP->>MW: POST /api/v1/repos/default/prs/42/approve
+    Note over MW: 9 层中间件链 -> AuthMiddleware JWT 验证
+    MW->>Route: 路由匹配
+    Route->>Handler: 路由到 approve handler
+    Handler->>Handler: RequirePermission("can_approve") 检查
+    Handler->>Handler: RequireRepoGroupAccess() 检查
+    Handler->>Platform: GitHub/GitLab ApprovePR()
+    Platform-->>Handler: approval 成功
+    Handler->>EB: PublishPR(pr_approved, ...)
+    Handler-->>HTTP: 200 OK {message: "PR approved"}
+    HTTP-->>CLI: handleWriteResponse
+    CLI->>User: "PR approved successfully"
+    Note over EB: 异步下发事件
+    EB->>WA: Writer Actor 串行化更新
+    WA->>DB: PutPRWithIndex: 更新审批状态
+```
 
-**所需权限**: 对应操作权限 (`can_approve`, `can_close` 等)
+设计要点：
+1. **认证传递**: JWT 令牌通过 `setAuthHeader` 附加到请求头，服务端 `AuthMiddleware` 验证
+2. **权限双检查**: 中间件层 `RequirePermission` + handler 层仓库组访问检查
+3. **异步事件**: 返回 200 后通过事件总线异步触发后续处理，不阻塞用户响应
+4. **错误处理**: `doRequest` 处理 401（认证失败）和 403（权限不足）两种常见错误
 
 ---
 
@@ -943,7 +1002,70 @@ func (f *Formatter) outputYAML(data interface{}) error {
 
 两种格式都使用标准库编码器，JSON 缩进 2 空格。
 
-### 6.4 当前使用情况
+### 6.4 Formatter 三种模式的 Dispatch 流程图
+
+```mermaid
+flowchart TD
+    A["Formatter.Output(data)"] --> B{ParseFormat(format)}
+    B -->|"table"| C["outputTable(data)"]
+    B -->|"json"| D["outputJSON(data)"]
+    B -->|"yaml"| E["outputYAML(data)"]
+
+    C --> F{reflect.ValueOf(data)}
+    F -->|nil| G["打印 'No data'"]
+    F -->|slice/array| H{元素类型}
+    H -->|map| I["outputMapSliceTable<br/>收集所有 key 作为表头<br/>按字母排序，缺失值留空"]
+    H -->|struct| J["outputStructSliceTable<br/>extractStructFields 取 JSON tag<br/>跳过复杂类型"]
+    H -->|简单值| K["逐行打印值"]
+    F -->|单个 map| L["outputMapTable<br/>key: value 格式"]
+    F -->|单个 struct| M["outputStructTable<br/>FieldName: value 格式"]
+    F -->|其他| N["fmt.Fprintf 默认"]
+
+    D --> O["json.NewEncoder<br/>SetIndent('', '  ')"]
+    E --> P["yaml.NewEncoder<br/>标准 YAML 序列化"]
+
+    O --> Q["os.Stdout"]
+    P --> Q
+    I --> Q
+    J --> Q
+    K --> Q
+    L --> Q
+    M --> Q
+    N --> Q
+```
+
+### 6.5 实际输出示例
+
+`asika pr list default` 在三种模式下的输出对比：
+
+**table 模式（默认）**：
+```
+ID                                    TITLE              STATE    PLATFORM   CREATED
+550e8400-e29b-41d4-a716-446655440000  修复登录页样式      open     github     2026-05-15
+550e8400-e29b-41d4-a716-446655440001  添加 CI 配置        merged   gitlab     2026-05-14
+```
+
+**json 模式** (`-o json`)：
+```json
+[
+  {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "title": "修复登录页样式",
+    "state": "open",
+    "platform": "github"
+  }
+]
+```
+
+**yaml 模式** (`-o yaml`)：
+```yaml
+- id: 550e8400-e29b-41d4-a716-446655440000
+  title: 修复登录页样式
+  state: open
+  platform: github
+```
+
+### 6.6 当前使用情况
 
 > **注意**: 当前 CLI 中大部分命令直接使用 `handleResponse` 系列函数进行输出，尚未全面迁移到 Formatter。Formatter 存在于代码库中作为基础设施，`--output` 标志在根命令中定义，为未来统一格式化做准备。
 
@@ -1156,4 +1278,47 @@ asika self-update --version v1.2.3
 
 # 更新并原地重启
 asika self-update --restart
+```
+
+---
+
+## 8. 错误处理与边界情况
+
+### 8.1 网络错误
+
+CLI 使用 Go 标准库 `http.DefaultClient`，默认没有超时设置。网络不通时：
+- `doRequest` 返回 `Error: failed to connect to server: <details>`
+- `doBatchRequestBytes` 返回 `Error: <details>`
+
+建议用户通过 `--server` 或 `ASIKA_SERVER` 环境变量检查服务端地址是否正确。
+
+### 8.2 认证错误
+
+| HTTP 状态码 | CLI 提示 | 建议解决 |
+|------------|---------|---------|
+| 401 | `Error: authentication failed. Use 'asika login' to authenticate.` | 重新登录或检查 token |
+| 403 | `Error: 权限不够` | 联系管理员提升权限 |
+
+### 8.3 空结果处理
+
+所有列表类命令（`pr list`、`queue list`、`user list` 等）在无数据时打印友好提示：
+- `"No PRs found"`（pr list）
+- `"No PRs in queue"`（queue list）
+- `"No users found"`（user list）
+
+而不是输出空表格或 panic。
+
+### 8.4 CLI 版本与服务端版本不匹配
+
+当 CLI 版本落后于服务端时，可能出现 API 路径不匹配或 JSON 字段解析失败。建议：
+- 定期运行 `asika self-update` 保持 CLI 最新
+- 使用 `asika version server` 检查服务端版本
+
+### 8.5 并发安全
+
+CLI 本身是单线程的串行工具。当多个用户同时使用 CLI 操作同一个 PR 时，服务端的 Writer Actor 通过串行化写入保证数据一致性。CLI 端不维护任何本地状态，每次命令都是独立的 HTTP 请求-响应。
+
+### 8.6 大列表分页
+
+当 PR 列表超过 1000 条时，服务端 API 可能返回分页响应。当前 CLI `handleResponse` 函数尚未处理分页——如果需要全量数据，建议使用 WebUI 或 `asika stats` 查看概览。
 ```

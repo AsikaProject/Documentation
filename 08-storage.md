@@ -1108,3 +1108,191 @@ func BackupToFile(dest string) error
 - 备份期间不阻塞并发读操作
 - 生成的备份文件可直接用作 `bbolt.Open` 的数据库文件
 - 建议在跨引擎迁移前执行备份作为安全网
+
+---
+
+## 10. bbolt 内部实现深入
+
+### 10.1 PutIssuePRLink 双向写入
+
+`PutIssuePRLink` 在 `bbolt_core.go:360-371` 中实现，使用复合键 `{issueID}:{prID}` 同时写入两个 bucket，确保正反向查询均为 O(1) 前缀扫描：
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant BB as bboltStorage
+    participant IPL as issue_pr_links bucket
+    participant IPL_PR as issue_pr_links_by_pr bucket
+
+    Caller->>BB: PutIssuePRLink(link)
+    BB->>BB: json.Marshal(link)
+    BB->>IPL: Put("{issueID}:{prID}", data)
+    BB->>IPL_PR: Put("{prID}:{issueID}", data)
+    Note over BB: 单次 db.Update 事务
+    BB-->>Caller: nil
+```
+
+GetIssuePRLinksByIssue 使用 `BucketForEachPrefix(BucketIssuePRLinks, issueID + ":", fn)` 高效遍历；GetIssuePRLinksByPR 同样使用前缀遍历在反向 bucket 中查找。
+
+### 10.2 PutPRDependency 双向依赖
+
+`PutPRDependency` 在 `bbolt_core.go:401-412` 中实现，使用 `{prID}:{dependsOnPRID}` 为正向 key，`{dependsOnPRID}:{prID}` 为反向 key：
+
+| 方法 | Bucket | 前缀 | 语义 |
+|------|--------|------|------|
+| GetPRDependenciesByPR | pr_dependencies | `{prID}:` | PR 依赖了哪些上游 |
+| GetPRDependentsByPR | pr_dependents | `{prID}:` | 哪些下游依赖此 PR |
+
+二者都在同一个 `db.Update` 事务中完成写入，保证一致性。MongoDB 实现通过 `{pr_id: 1}` 和 `{depends_on_pr_id: 1}` 双索引实现同样的查询效率。
+
+### 10.3 PutPRTemplate 组合键
+
+`PutPRTemplate` 在 `bbolt_core.go:442-449` 中使用 `{repoGroup}:{platform}` 作为复合 key，例如 `"team-a:github"`。`GetPRTemplate` 通过 `Get(BucketPRTemplates, key)` 读取后 `json.Unmarshal` 为 `*models.PRTemplate`。模板包含 `HasChecklist` 布尔字段，用于检测 PR 描述体中的 checklist 完成情况。
+
+### 10.4 PR Stack CRUD
+
+`PRStack` 的完整 CRUD 操作在 `bbolt_core.go:464-499`：
+
+```mermaid
+flowchart LR
+    subgraph PRStack CRUD
+        PS_PUT["PutPRStack(stack)\nkey=stack.ID"] --> PS_GET["GetPRStack(id)\nGet + Unmarshal"]
+        PS_GET --> PS_LIST["ListPRStacks()\nForEach + Unmarshal\n过滤无效"]
+        PS_LIST --> PS_DEL["DeletePRStack(id)\n直接 Delete"]
+    end
+```
+
+- `PutPRStack`: `b.Put(BucketPRStacks, stack.ID, data)` 覆盖写入
+- `GetPRStack`: `Get(BucketPRStacks, id)` + `json.Unmarshal`
+- `ListPRStacks`: `ForEach(BucketPRStacks, fn)` 遍历全部，跳过 Unmarshal 失败的条目
+- `DeletePRStack`: `Delete(BucketPRStacks, id)` 直接删除
+
+### 10.5 bbolt 初始化关键参数
+
+```
+bbolt.Open(dbPath, 0600, &bbolt.Options{Timeout: 30 * time.Second})
+```
+
+- **Timeout=30s**: 文件锁等待超时，防止多个进程同时打开同一 .db 文件导致死锁
+- **FileMode=0600**: 仅属主可读写，数据库包含敏感数据（Token hash、API Key 等）
+- **FreelistType**: 默认为 hashmap freelist，可切换为 `FreelistArrayType` 提升数据库文件回收效率（在大规模写入场景下）
+
+---
+
+## 11. MongoDB 其他方法实现
+
+### 11.1 Issue-PR 链接的 MongoDB 实现
+
+`mongoStorage.PutIssuePRLink` 在 `mongo_core.go:375-400` 中使用 BSON 文档结构。正向文档 `_id = {issueID}:{prID}`，反向文档 `_id = {prID}:{issueID}`。GetIssuePRLinksByIssue 使用 `Find(ctx, bson.M{"issue_id": issueID})` 查询，利用 MongoDB 的 `idx_ipl_pr_id` 索引（`{pr_id: 1}`）加速 PR 维度的查询。
+
+### 11.2 PR 依赖的 MongoDB 实现
+
+`mongoStorage.PutPRDependency` 在 `mongo_core.go:440-456` 中使用单一集合 `BucketPRDependencies`，但通过两个索引键支持双向查询：
+
+```go
+// 正向查询: 按 pr_id 过滤
+cursor, err := s.coll(BucketPRDependencies).Find(ctx, bson.M{"pr_id": prID})
+// 反向查询: 按 depends_on_pr_id 过滤
+cursor, err := s.coll(BucketPRDependencies).Find(ctx, bson.M{"depends_on_pr_id": prID})
+```
+
+MongoDB 原生索引 `idx_pr_dep_on`（`{depends_on_pr_id: 1}`）确保反向查询不会触发全集合扫描。
+
+### 11.3 PR 模板和 Stack 的 MongoDB 实现
+
+PR 模板和 PR Stack 在 MongoDB 中采用一致的"先 InsertOne，冲突时 ReplaceOne"模式：
+
+```go
+_, err := s.coll(bucket).InsertOne(ctx, doc)
+if err != nil {
+    _, err = s.coll(bucket).ReplaceOne(ctx, bson.M{"_id": doc["_id"]}, doc, options.Replace().SetUpsert(true))
+}
+```
+
+这种模式比直接 Upsert 更明确地区分新建和更新操作，并在 InsertOne 成功时减少一次查询开销。
+
+### 11.4 MongoDB Context 超时矩阵
+
+| 方法组 | 超时 | 说明 |
+|--------|------|------|
+| Put/Get/Delete/PutAPIKey/GetAPIKey 等点操作 | 10s | 单文档操作 |
+| ForEach/ForEachPrefix/BucketForEachPrefix 遍历 | 60s | 批量光标遍历 |
+| Ping | 5s | 连通性检测 |
+| Close/Disconnect | 10s | 优雅关闭连接 |
+
+---
+
+## 12. 双重写入与数据一致性
+
+### 12.1 事务边界对比
+
+| 方法 | 写入操作数 | bbolt 原子性 | MongoDB 原子性 |
+|------|-----------|-------------|---------------|
+| PutPRWithIndex | 1 主记录 + 2 索引 | ✅ 单 db.Update | ❌ 三个独立操作 |
+| AppendAuditLogEx | 1 日志 + 5 索引 | ✅ 单 db.Update | ❌ 六个独立操作 |
+| PutIssuePRLink | 2 个 bucket | ✅ 单 db.Update | ❌ 两个独立操作 |
+| PutPRDependency | 2 个 bucket | ✅ 单 db.Update | ❌ 两个独立操作 |
+
+bbolt 的全局写锁保证了多 bucket 写入的事务性。MongoDB 缺乏跨文档事务支持（未启用副本集事务），但应用层的幂等设计确保了最终一致性——所有 PUT 操作都是覆盖写入，重放不会产生重复数据。
+
+### 12.2 幂等性保障
+
+所有 PUT 操作均为幂等设计：
+
+- **bbolt**: `b.Put(key, value)` 直接覆盖旧值
+- **MongoDB**: `ReplaceOne with Upsert` 覆盖已有文档
+- **索引**: 索引 bucket/collection 同样是覆盖语义，重复写入同一索引条目不会产生重复数据
+
+---
+
+## 13. 跨空间依赖与升级规则
+
+### 13.1 CrossSpaceDep 设计
+
+`cross_space_deps` bucket 的 key 格式为 `{sourcePRID}:{targetPRID}`，value 为 `CrossSpaceDep` JSON。当两个属于不同团队空间的 PR 存在依赖关系时，系统通过此 bucket 协调跨空间的合并顺序：
+
+```
+sourcePRID = "space-A-pr-123"
+targetPRID = "space-B-pr-456"
+key = "space-A-pr-123:space-B-pr-456"
+```
+
+### 13.2 EscalationRules 工作流
+
+`escalation_rules` bucket 存储 PR 的升级状态，key 可以是 `{prID}`（针对特定 PR）或 `"default"`（全局默认配置）：
+
+```json
+{
+  "level": "operator",
+  "last_escalation": "2026-05-15T10:00:00Z"
+}
+```
+
+升级规则触发机制：
+1. PR 在合并队列中等待超过预设时间
+2. 系统检查 `escalation_rules` 中的升级等级
+3. 如果 `last_escalation` 超过冷却期，触发下一级通知
+4. 升级链：`viewer → operator → admin`
+5. 通知途径：根据空间配置的通知渠道发送升级告警
+
+---
+
+## 14. 性能优化总结
+
+### 14.1 索引策略对比
+
+| 策略 | bbolt | MongoDB |
+|------|-------|---------|
+| PR 主键 | 应用层索引 bucket | 原生唯一索引 `{id: 1}` |
+| PR 仓库组+编号 | 应用层索引 bucket | 原生唯一复合索引 `{repo_group: 1, pr_number: 1}` |
+| 前缀遍历 | Cursor.Seek O(log n) | `$regex` O(n) |
+| 审计日志多维 | 手动 5 维索引 key | 手动 audit_log_index collection |
+| 查询性能 | 读 O(log n) + 一次 Get | 原生索引 O(log n) |
+
+### 14.2 Writer Actor 吞吐量分析
+
+Writer Actor 通道容量为 256，在突发写入场景下起到削峰填谷的作用：
+
+- **平均延迟**: 串行化带来的额外延迟约 <100μs（bbolt Update 本身约 50-200μs）
+- **背压**: 当 channel 满时，生产者 goroutine 阻塞等待，自然形成背压
+- **批量收益**: 多个写入请求在 channel 中排队，bbolt 的 B+tree 批量写入可以减少磁盘回写次数

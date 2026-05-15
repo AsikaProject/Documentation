@@ -84,6 +84,43 @@ type Checker struct {
 - `checkCI` — 检查 CI 状态
 - `tryAutoRebase` — 自动变基解决冲突
 
+### 1.4 完整数据流时序
+
+从 PR 获批到最终合并的完整交互过程，涉及 Consumer、Manager、Checker、PlatformClient 和 Git 五个角色：
+
+```mermaid
+sequenceDiagram
+    participant Consumer as Event Consumer
+    participant Mgr as Queue Manager
+    participant Chk as Checker
+    participant Client as Platform Client
+    participant Git as gitutil
+
+    Consumer->>Mgr: AddToQueue(pr)
+    Note over Mgr: 创建 QueueItem<br/>Status=waiting
+    Mgr->>Mgr: 检查 PR 是否已在队列
+    Mgr->>Mgr: 检查是否 draft/non-open
+    Mgr-->>Consumer: nil (ok)
+
+    loop 每 30 秒 Queue Checker
+        Mgr->>Mgr: CheckQueue()
+        Mgr->>Chk: ShouldMerge(item)
+        Chk->>Chk: getPRFromDB (3 层查找)
+        Chk->>Chk: tryAutoRebase (if conflict)
+        Chk->>Client: fetchApprovals<br/>(最多 3 次重试)
+        Client-->>Chk: approval list
+        Chk->>Client: checkCI<br/>(GetPRCommits + GetCIStatus)
+        Client-->>Chk: CI status
+        Chk->>Chk: Eval(expression, context)
+        Chk-->>Mgr: (true, nil) or (false, err)
+        Mgr->>Mgr: Status=merging
+        Mgr->>Client: MergePR<br/>(可选尝试RebaseBeforeMerge)
+        Mgr->>Mgr: Status=done/failed
+    end
+```
+
+这个时序图展示了从 PR 被 Consumer 接收后，Manager 和 Checker 之间的完整交互循环。每个 30 秒的检查周期内，Checker 依次执行 PR 查找、冲突处理、审批获取（含重试）、CI 状态查询和表达式求值。只有全部条件满足时，Manager 才会执行合并操作。
+
 ---
 
 ## 二、队列项状态机
@@ -135,7 +172,47 @@ stateDiagram-v2
     end note
 ```
 
-### 2.3 关键转换规则
+### 2.3 状态转换的详细条件
+
+状态转换不仅取决于当前状态，还取决于检查结果和错误类型：
+
+```mermaid
+stateDiagram-v2
+    [*] --> waiting: AddToQueue<br/>PR open 且不在队列
+    waiting --> checking: ScheduleAt 已到<br/>或未设置
+    waiting --> waiting: ScheduleAt 未来<br/>跳过本次检查
+    
+    checking --> waiting: ShouldMerge=false<br/>(条件不满足)
+    checking --> waiting: transient error<br/>(网络/API临时故障)
+    checking --> merging: ShouldMerge=true<br/>(全部检查通过)
+    checking --> failed: fatal error<br/>(PR不存在/配置错误)
+    
+    merging --> done: MergePR 成功
+    merging --> failed: MergePR 拒绝<br/>或 fast-forward rebase 失败
+    
+    done --> [*]: CheckQueue 清理
+    failed --> waiting: CheckQueue 自动重试
+    failed --> [*]: 管理员手动删除
+    
+    note right of waiting
+        可以含 ScheduleAt<br/>实现定时合并
+    end note
+    
+    note right of checking
+        PR查找(3层) → 冲突处理<br/>→ 审批(3重试) → CI检查<br/>→ 表达式求值 → 回退
+    end note
+    
+    note right of merging
+        如果 FastForwardOnly<br/>先 rebase 再 merge
+    end note
+```
+
+错误类型对状态转换的影响：
+- **短暂错误**（TransientError）：网络超时、连接重置、速率限制等临时故障 → 状态保持 `waiting`，下次检查重试
+- **致命错误**（fatal error）：PR 不存在、配置缺失、平台客户端未找到等 → 状态置为 `failed`，记录错误原因
+- **条件不满足**：审批不足、CI 未通过、表达式返回 false → 状态退回 `waiting`，等待下次检查
+
+### 2.4 关键转换规则
 
 | 当前状态 | 事件 | 下一状态 | 条件 |
 |---------|------|---------|------|
@@ -324,6 +401,92 @@ return true, nil        // 全部通过，可以合并
 
 如果配置了 `Expression`，则跳过回退逻辑，完全由表达式决定。
 
+### 3.8 六步骤的交互时序
+
+```mermaid
+sequenceDiagram
+    participant Mgr as Manager (CheckQueue)
+    participant Chk as Checker
+    participant Client as Platform API
+    participant Git as Git Repo
+
+    Mgr->>Mgr: ForEach 遍历队列项
+    Mgr->>Chk: ShouldMerge(item)
+
+    Chk->>Chk: Step 1: PR 查找 (3 层策略)
+    Note right of Chk: PRIndex → 直接 key → 前缀扫描
+
+    alt HasConflict 且 Expression 为空
+        Chk->>Chk: Step 2: 尝试自动变基
+        Chk->>Client: GetPRBranchInfo
+        Client-->>Chk: head + base branch
+        Chk->>Git: gitutil.Rebase
+        Git-->>Chk: success/failure
+    else 无冲突或有自定义表达式
+        Note right of Chk: 跳过冲突处理
+    end
+
+    Chk->>Client: Step 3: 获取审批列表
+    loop 最多 3 次重试
+        Client-->>Chk: approval list / error
+    end
+    Note right of Chk: 同时计算 core_approved
+
+    alt CICheckRequired 且配置了 CI
+        Chk->>Client: Step 4: CI 检查
+        Client-->>Chk: commit SHA + CI status
+    else
+        Note right of Chk: CI=none, 跳过
+    end
+
+    alt Expression 不为空
+        Chk->>Chk: Step 5: 表达式求值
+        Note right of Chk: Eval(expr, context) → bool
+    else
+        Chk->>Chk: Step 6: 回退逻辑
+        Note right of Chk: approvals >= required AND CI == success
+    end
+
+    Chk-->>Mgr: shouldMerge (true/false) + error
+    Mgr->>Mgr: 更新状态 waiting/merging/failed
+```
+
+### 3.9 步骤细节说明
+
+**Step 1 — PR 查找（3 层策略）**：
+- 第一层：`db.GetPRByIndex(prID)` 通过 PRIndex 索引桶快速定位，时间复杂度 O(1)
+- 第二层（回退）：`db.Get(BucketPRs, repoGroup#prID)` 直接按键读取，适合索引不存在时的降级
+- 第三层（兜底）：`db.BucketForEachPrefix(BucketPRs, repoGroup#)` 按仓库组前缀扫描，是最慢但最可靠的方案
+- 第三层扫描会跳过 JSON 解析失败的损坏记录，并记录 `corrupted_count` 警告日志
+
+**Step 2 — 冲突处理**：
+- 仅在 `HasConflict=true` 且未配置自定义表达式时触发自动变基
+- 前提条件：PR 作者必须勾选"允许维护者修改"（`MaintainerCanModify`）
+- 变基失败不会导致检查失败，而是返回 `false` 让 PR 继续等待，下次检查再试
+- 自动变基使用 `gitutil.Rebase()` —— 在服务端克隆仓库、执行 rebase、强制推送到 PR 分支
+
+**Step 3 — 审批检查**：
+- `fetchApprovals` 通过平台 API 获取当前 PR 的所有审批用户列表
+- 3 次重试机制仅针对网络短暂错误（`isTransientError`），其他错误直接返回
+- 同时维护 `coreSet` 统计核心贡献者的审批数（`coreApproved`），供表达式使用
+- 审批列表也写入 `item.Criteria.ApprovedBy`，供外部查询
+
+**Step 4 — CI 检查**：
+- 仅在 `mq.CICheckRequired=true` 且仓库组配置了 CI 时执行
+- 流程：获取最新 commit → 查询该 commit 的 CI 状态
+- 空 commit 列表视为"无 CI 需要检查"，返回 `(true, "none", nil)`
+- CI 查询失败返回 `TransientError`，不会置为 failed
+
+**Step 5 — 表达式求值**：
+- 将当前 PR 上下文（审批数、CI 状态、标签、年龄等）注入 `EvalContext`
+- 调用 `Eval(expression, context)` 返回布尔值
+- 表达式语法错误导致检查失败，状态变为 `failed`
+
+**Step 6 — 回退逻辑**：
+- 未配置表达式时的默认合并条件：`approvals >= RequiredApprovals && (ciStatus == "none" || ciStatus == "success")`
+- 逐个检查审批数和 CI 状态，全部满足返回 `true`
+- 这是系统的安全兜底策略，确保即使不配置表达式也有合理的合并门槛
+
 ---
 
 ## 四、表达式引擎
@@ -489,6 +652,108 @@ func Eval(expr string, ctx EvalContext) (bool, error) {
 | 类型不匹配 `"approvals == success"` | `cmpFloat` 将字符串转为 float64（=0），与 int 比较 |
 | `ci` 值为 `"none"` | 视为 CI 未配置，字符串比较 |
 | 括号不匹配 | 解析器直接处理，不是特别处理 |
+
+### 4.8 表达式求值示例详解
+
+以下通过具体示例展示表达式引擎的递归下降求值过程：
+
+```mermaid
+flowchart TD
+    subgraph 示例表达式求值过程
+        A["表达式:<br/>approvals >= 2 AND ci == 'success'"] --> B[parse: 最外层 AND]
+        B --> C["左: approvals >= 2"]
+        B --> D["右: ci == 'success'"]
+        
+        C --> C1[evalComparison]
+        C1 --> C2[resolve('approvals') → 3]
+        C1 --> C3[resolve('2') → 2]
+        C1 --> C4[3 >= 2 → true]
+        
+        D --> D1[evalComparison]
+        D1 --> D2[resolve('ci') → 'success']
+        D1 --> D3[resolve('success') → 'success']
+        D1 --> D4['success' == 'success' → true]
+        
+        C4 --> E{AND 短路?}
+        D4 --> E
+        E -->|左 true, 右 true| F[最终结果: true ✓]
+    end
+
+    subgraph 复杂表达式求值过程
+        G["表达式:<br/>(approvals >= 1 AND ci == 'success')<br/>OR (age_hours > 24)"]
+        G --> H[parse: 最外层 OR]
+        H --> I["左: (approvals >= 1 AND ci == 'success')"]
+        H --> J["右: age_hours > 24"]
+        
+        I --> I1[去掉括号]
+        I1 --> I2[parse: AND]
+        I2 --> I3["左: approvals >= 1 → true"]
+        I2 --> I4["右: ci == 'success' → false"]
+        I3 --> I5{AND 短路}
+        I4 --> I5
+        I5 --> I6["左 true, 右 false → false"]
+        
+        I6 --> K{OR 短路?}
+        J --> J1[evalComparison]
+        J1 --> J2["age_hours=12 > 24 → false"]
+        J2 --> K
+        K -->|左 false, 右 false| L["最终结果: false ✗"]
+    end
+```
+
+**示例 1：基础审批 + CI 通过**
+```
+表达式: approvals >= 2 AND ci == "success"
+上下文: Approvals=3, CIStatus="success"
+求值: true AND true → true ✓
+```
+
+**示例 2：核心贡献者 + 无冲突**
+```
+表达式: core_approved >= 1 AND NOT conflict AND NOT draft  
+上下文: CoreApproved=2, HasConflict=false, IsDraft=false
+求值: true AND true AND true → true ✓
+```
+典型场景：至少一位核心成员审批，代码无冲突且非草稿即可合并。适用于中小型团队，对核心成员的审批给予更高权重。
+
+**示例 3：作者白名单**
+```
+表达式: author IN ["bot", "admin"] AND ci == "success"
+上下文: Author="bot", CIStatus="success"
+求值: true AND true → true ✓
+```
+典型场景：自动化机器人（dependabot/renovate）和 CI 管理员的 PR 在 CI 通过后自动合并。其他人需要人工审批。
+
+**示例 4：寿命令牌（时间放宽条件）**
+```
+表达式: (approvals >= 1 AND ci == "success") OR (age_hours > 48 AND approvals >= 2)
+上下文: Approvals=2, CIStatus="pending", AgeHours=72
+求值: (true AND false) OR (true AND true) → false OR true → true ✓
+```
+典型场景：PR 等待超过 48 小时后放宽合并条件，即使在 CI 未完成时也允许合并。适用于实验性分支或低风险变更。
+
+**示例 5：标签驱动合并**
+```
+表达式: label IN ["auto-merge", "LGTM"] AND NOT conflict
+上下文: Labels={"auto-merge": true}, HasConflict=false
+求值: true AND true → true ✓
+```
+典型场景：维护者打上 `auto-merge` 标签后，PR 自动走合并流程。多标签通过 `OR` 连接实现灵活匹配。
+
+**示例 6：严格模式（全核心审批 + CI）**
+```
+表达式: core_approved >= 3 AND ci == "success" AND NOT conflict AND age_hours > 1
+上下文: CoreApproved=3, CIStatus="success", HasConflict=false, AgeHours=4
+求值: true AND true AND true AND true → true ✓
+```
+典型场景：核心项目需要至少 3 位核心成员审批、CI 通过、无冲突且 PR 存在超过 1 小时（防止刚创建就被合并）。
+
+**示例 7：无条件通过**
+```
+表达式: "" (空字符串)
+求值: true ✓
+```
+适用于无需任何检查的内部仓库或文档仓库。
 
 ---
 
@@ -665,6 +930,84 @@ flowchart LR
 
 串行验证适用于**严格线性历史**要求的仓库：先变基到最新 base → 推送触发 CI → CI 通过后才标记合并就绪 → 最后由 CheckQueue 执行合并。这防止了 main 分支在 PR 等待期间被其他合并推进后，PR 的 CI 状态与实际代码不匹配的问题。
 
+### 6.5 Serial Worker 6 阶段处理时序
+
+```mermaid
+sequenceDiagram
+    participant Trigger as Queue Checker 30s
+    participant SW as Serial Worker
+    participant Git as gitutil
+    participant Client as Platform API
+    participant DB as bbolt
+
+    Trigger->>SW: process()
+    SW->>DB: ForEach BucketSerialQueue
+    DB-->>SW: items list
+
+    loop 每个队列项
+        SW->>SW: processOne - switch(ValidationStatus)
+
+        alt validating
+            SW->>Client: GetPRBranchInfo
+            Client-->>SW: head + base branch
+            SW->>Git: RebaseAndPush(clonePath, cloneURL, token, head, base)
+            alt 成功
+                Git-->>SW: ok
+                SW->>DB: ValidationStatus=waiting_ci
+            else 失败
+                Git-->>SW: error
+                SW->>DB: ValidationStatus=validation_failed
+            end
+        end
+
+        alt waiting_ci
+            SW->>Client: GetPRCommits + GetCIStatus
+            alt status == pending/running
+                SW->>DB: ValidationStatus=ci_running
+            else status == success
+                SW->>DB: ValidationStatus=ready
+            else status == failure
+                SW->>DB: ValidationStatus=validation_failed, reason="CI failed"
+            end
+        end
+
+        alt ci_running
+            SW->>Client: 轮询 GetCIStatus
+            alt success
+                SW->>DB: ValidationStatus=ready
+            else failure
+                SW->>DB: ValidationStatus=validation_failed
+            else 超时 30 分钟
+                SW->>DB: ValidationStatus=validation_failed, reason="timeout"
+            end
+        end
+
+        alt ready
+            SW->>DB: Status=ready, ready for merge
+        end
+    end
+```
+
+### 6.6 阶段间关键时间约束
+
+| 阶段 | 超时时间 | 超时处理 |
+|------|---------|---------|
+| `validating → rebasing` | 10 分钟（`checkRebaseStatus`） | 置为 `validation_failed` |
+| `waiting_ci → ci_running` | 无独立超时，依赖下一阶段 | 持续等待 CI 返回确定状态 |
+| `ci_running → ready/failed` | 30 分钟（从 `ValidationStarted` 算起） | 置为 `validation_failed` |
+
+### 6.7 与 CheckQueue 的协作关系
+
+串行验证路径和标准 CheckQueue 路径可以同时存在，但一个 PR 在任意时刻只能在一个路径中。协作方式：
+
+1. PR 先通过标准 CheckQueue 的审批和 CI 检查
+2. 如果仓库配置了串行验证，PR 被 Enqueue 到 `BucketSerialQueue`
+3. Serial Worker 执行 Rebase+Push → 等待 CI 重新运行 → 标记 Ready
+4. 标记 Ready 后（`item.Status=ready`），PR 从串行队列中被移除
+5. 随后 CheckQueue 再次检查该 PR 时发现条件已满足（包括新 CI 通过），执行合并
+
+这种设计实现了"变基前检查 → 变基后重新验证 → 合并"的三段式安全保证，是保障 main 分支质量的关键防线。
+
 ---
 
 ## 七、恢复机制
@@ -720,6 +1063,94 @@ for _, dk := range doneKeys {
     db.Delete(db.BucketQueueItems, dk)
 }
 ```
+
+### 7.4 崩溃恢复完整时序
+
+当 daemon 意外崩溃后重启时，`Recover()` 机制处理卡住（stuck）队列项的完整流程：
+
+```mermaid
+sequenceDiagram
+    participant Daemon as Daemon 启动
+    participant Mgr as Manager.Recover
+    participant DB as bbolt
+    participant Client as Platform API
+
+    Note over Daemon: 之前运行的 daemon<br/>在处理 merging 时崩溃
+
+    Daemon->>Mgr: Recover() (启动时调用)
+    Mgr->>DB: ForEach BucketQueueItems
+    DB-->>Mgr: 扫描所有队列项
+
+    loop 每个队列项
+        Mgr->>Mgr: 检查 Status
+
+        alt Status == merging
+            Note right of Mgr: 合并过程中崩溃
+            Mgr->>Client: GetPR (fetch 当前 PR 状态)
+
+            alt PR 已合并 (State == merged)
+                Note right of Mgr: 平台已合并成功，只是状态未同步
+                Mgr->>DB: Delete(队列项)
+                Note right of Mgr: ✓ 安全删除，防重複合併
+            else PR 未合并
+                Note right of Mgr: 合併尚未執行或失敗
+                Mgr->>DB: Status=waiting, FailureReason=""
+                Note right of Mgr: ✓ 重置後重新檢查
+            end
+
+        else Status == checking
+            Note right of Mgr: 檢查過程中崩潰
+            Mgr->>DB: Status=waiting, FailureReason=""
+            Note right of Mgr: ✓ 安全重置，下次重試
+
+        else Status == waiting/done/failed
+            Note right of Mgr: 不需要處理
+        end
+    end
+
+    Note over Mgr: 恢復完成
+    Daemon->>Daemon: 後續: CheckQueue 定時觸發<br/>重新評估所有 waiting 項
+```
+
+**崩溃恢复的关键判断逻辑**：
+
+```
+队列项状态 = merging？
+  ├─ PR 在平台上已合并 → 删除队列项（防止二次合并）
+  └─ PR 在平台上未合并 → 重置为 waiting（重新走合并流程）
+
+队列项状态 = checking？
+  └─ 无条件重置为 waiting（检查结果丢失，下次重新检查）
+```
+
+这种设计确保崩溃恢复的**幂等性**：即使 `Recover()` 被重复调用（如 daemon 反复崩溃重启），也不会导致 PR 被重复合并。关键在于每次恢复时都通过平台 API 验证 PR 的当前状态，而不是盲目重置。
+
+### 7.5 队列项生命周期中的恢复点
+
+```mermaid
+flowchart LR
+    subgraph 正常路径
+        A[waiting] --> B[checking]
+        B --> C[merging]
+        C --> D[done]
+        D --> E[已清理]
+    end
+
+    subgraph 崩溃恢复点
+        F[ ⚡ crash]
+        G[ ⚡ crash]
+    end
+
+    B -->|崩溃| F
+    C -->|崩溃| G
+    F -.->|Recover 重置| A
+    G -.->|Recover 检查平台状态| A
+
+    style F fill:#e74c3c,color:#fff
+    style G fill:#e74c3c,color:#fff
+```
+
+崩溃恢复的设计哲学：**宁可延迟合并，不可重复合并**。从 `merging` 恢复时通过 API 确认 PR 状态再决策，正是这一原则的体现。
 
 ---
 

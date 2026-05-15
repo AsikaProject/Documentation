@@ -608,6 +608,232 @@ go func() {
 - **间隔**: 固定 1 小时
 - **影响**: 防止内存泄漏
 
+### 4.3 Worker 调度周期与处理逻辑
+
+每个 Worker 都有独立的调度周期和处理逻辑。下面用 mermaid 图逐一展示内部的时序和执行流程。
+
+#### 队列检查器调度周期
+
+```mermaid
+sequenceDiagram
+    participant Timer as 定时器 (30s)
+    participant QC as 队列检查器
+    participant QM as Merge Queue
+    participant DB as 数据库
+
+    loop 每 30 秒
+        Timer->>QC: tick
+        QC->>QM: CheckQueue()
+        QM->>DB: 读取队列所有项目
+        DB-->>QM: [PR-1, PR-2, ...]
+        loop 遍历每个项目
+            QM->>QM: 检查批准数 ≥ min_approvals?
+            QM->>QM: 检查 CI 状态是否通过?
+            QM->>QM: 检查是否存在合并冲突?
+            QM->>QM: 检查 ScheduleAt 是否到达?
+            alt 所有条件满足
+                QM->>QM: 执行自动合并
+                QM->>DB: 更新状态为 merged
+            else 任一条件不满足
+                QM->>DB: 更新状态等待下次检查
+            end
+        end
+    end
+```
+
+#### 垃圾检测器调度周期
+
+```mermaid
+sequenceDiagram
+    participant Timer as 定时器 (window/2)
+    participant SD as Spam Detector
+    participant DB as 数据库
+    participant PR as PR 数据
+
+    loop 动态间隔 (默认 5min)
+        Timer->>SD: tick
+        SD->>PR: Scan() 遍历新 PR
+        loop 每个可疑 PR
+            SD->>SD: 检查作者提交频率
+            SD->>SD: 检查标题关键字匹配
+            alt 检测为垃圾
+                SD->>DB: 标记 spam
+                SD->>DB: 增加作者触发计数
+            else 正常 PR
+                SD->>DB: 记录已扫描
+            end
+        end
+    end
+```
+
+#### 轮询器调度周期
+
+```mermaid
+sequenceDiagram
+    participant Timer as 定时器 (配置间隔)
+    participant P as Poller
+    participant API as 平台 API
+    participant DB as 数据库
+    participant Bus as Event Bus
+
+    Note over P: PollOnce() 启动时立即执行一次
+    loop 按配置间隔 (非强制轮询模式)
+        Timer->>P: tick
+        P->>API: 拉取仓库 PR 列表
+        API-->>P: 返回 PR 数据
+        loop 每个 PR
+            P->>DB: 检查是否已存在
+            alt 新 PR
+                P->>DB: 存储新记录
+                P->>Bus: 发布 pr_opened 事件
+            else 状态已变化
+                P->>DB: 更新状态
+                P->>Bus: 发布 pr_synced 事件
+            else 无变化
+                P->>DB: 跳过
+            end
+        end
+    end
+    Note over P: 强制轮询模式强制跳过间隔检查
+```
+
+#### 事件消费者调度周期
+
+```mermaid
+sequenceDiagram
+    participant Bus as Event Bus
+    participant EC as Event Consumer
+    participant WP as Worker Pool
+    participant W1 as Worker-1
+    participant W2 as Worker-2
+    participant WN as Worker-N
+
+    loop 持续运行
+        Bus->>EC: 发布事件
+        EC->>WP: 分发到工作池
+        WP->>WP: 选择空闲 Worker
+        alt 有空闲 Worker
+            WP->>W1: 分配任务
+            W1->>W1: 处理事件
+            W1-->>WP: 处理完成
+        else 无空闲 Worker
+            WP->>WP: 检查扩容条件
+            alt 满足扩容阈值
+                WP->>WN: 创建新 Worker (最多 maxWorkers)
+                WN->>WN: 处理事件
+            else 已达上限
+                WP->>WP: 排队等待空闲
+            end
+        end
+        WP->>WP: 检查缩容条件
+    end
+```
+
+#### 过期检查器调度周期
+
+```mermaid
+sequenceDiagram
+    participant Timer as 定时器 (6h)
+    participant SC as Stale Checker
+    participant DB as 数据库
+
+    Note over SC: 启动时立即执行 CheckAllGroups()
+    loop 每 6 小时
+        Timer->>SC: tick
+        SC->>SC: CheckAllGroups()
+        loop 每个仓库组
+            SC->>DB: 获取开放 PR 列表
+            DB-->>SC: 开放 PR
+            loop 每个 PR
+                SC->>SC: 检查最后更新时间和标签
+                alt 超过 days_until_stale 且无豁免标签
+                    SC->>DB: 标记 stale 标签
+                    alt 超过 days_until_close
+                        SC->>DB: 自动关闭 PR
+                    end
+                else 有豁免标签
+                    SC->>SC: 跳过此 PR
+                end
+            end
+        end
+    end
+```
+
+#### Webhook 重试 Worker 调度周期
+
+```mermaid
+sequenceDiagram
+    participant Timer as 定时器 (1min)
+    participant WR as Webhook Retry
+    participant DB as 数据库
+    participant API as 目标 Webhook API
+
+    loop 每分钟
+        Timer->>WR: tick
+        WR->>DB: 查询失败投递记录
+        DB-->>WR: [delivery-1, delivery-2, ...]
+        loop 每条失败记录
+            WR->>WR: 计算指数退避时间
+            alt 已达到重试时间
+                WR->>API: 重新投递 webhook
+                alt 投递成功 (2xx)
+                    API-->>WR: 200 OK
+                    WR->>DB: 标记成功
+                    WR->>DB: 清理 webhook_dedup
+                else 投递失败 (5xx)
+                    API-->>WR: 服务错误
+                    WR->>DB: 更新退避指数
+                end
+            else 未达重试时间
+                WR->>WR: 跳过等待下次周期
+            end
+        end
+    end
+```
+
+#### 串行验证 Worker 状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> 等待队列: 注册 serial_worker
+    等待队列 --> 获取项目: 从 serial_queue 出队
+    获取项目 --> 变基: rebase 到最新主干
+    变基 --> 验证 CI: rebase 成功
+    变基 --> 标记失败: rebase 冲突无法解决
+    验证 CI --> 标记就绪: CI 再次验证通过
+    验证 CI --> 标记失败: CI 再次验证失败
+    标记就绪 --> [*]: 移入合并队列
+    标记失败 --> [*]: 通知用户
+```
+
+#### 升级 Worker 调度周期
+
+```mermaid
+sequenceDiagram
+    participant Timer as 定时器 (1h)
+    participant EW as Escalation Worker
+    participant DB as 数据库
+    participant N as 通知器
+
+    loop 每小时
+        Timer->>EW: tick
+        EW->>DB: 扫描所有开放 PR
+        DB-->>EW: 开放 PR 列表
+        loop 每个开放 PR
+            EW->>EW: 从标签计算优先级分
+            EW->>EW: 从文件路径计算优先级分
+            EW->>EW: 计算开放时长
+            alt 高分 + 长时间未处理
+                EW->>N: 发送 tech_lead 升级通知
+            else 中分 + 中等时间
+                EW->>N: 发送 team 通知
+            else 低分或短时间
+                EW->>N: 发送 reviewer 提醒
+            end
+        end
+    end
+```
+
 #### 指标日志记录 — 5 分钟
 
 在 `main()` 中通过 `server.LogMetrics(*metricsInterval)` 启动，每 5 分钟记录一次 Go runtime 指标。
@@ -1092,3 +1318,243 @@ go func() {
 4. 最后关数据库——确保所有数据已持久化
 
 如果顺序反了（先关数据库再停工作线程），工作线程可能在关闭过程中尝试写数据库导致 panic。
+
+---
+
+## 10. Bootstrap 错误处理与重试机制
+
+Bootstrap 过程中实现了多层错误处理和重试策略，确保在临时故障（如网络抖动、文件锁争用、API 暂时不可用）时系统能够自动恢复或优雅降级。
+
+### 10.1 错误传播路径总览
+
+```mermaid
+flowchart TD
+    A["main() 启动"] --> B{"config.Load<br/>成功?"}
+    B -->|失败| C["进入初始模式<br/>server.NewServer(nil, nil)<br/>提供 WebUI 引导"]
+    B -->|成功| D["core.Bootstrap(cfg)"]
+
+    D --> E{"步骤 1: 数据库 InitWithRetry<br/>最多 5 次重试"}
+    E -->|全部失败| F["返回错误 → os.Exit(1)"]
+    E -->|成功| G{"步骤 3: RunMigrations"}
+    G -->|失败| F
+    G -->|成功| H{"步骤 7: CheckMergeMethods"}
+    H -->|失败| I["os.Exit(3)<br/>合并方法不可知"]
+    H -->|成功| J{"步骤 9: StartWorkers<br/>部分 Worker 可能失败"}
+    J -->|部分失败| K["记录 WARN 日志<br/>剩余功能继续运行"]
+    J -->|全部成功| L["Bootstrap 完成"]
+    L --> M["ic.Server.Start()<br/>非阻塞启动 HTTP"]
+    M --> N["等待 SIGINT/SIGTERM"]
+
+    style C fill:#3182ce,color:#fff
+    style F fill:#e53e3e,color:#fff
+    style I fill:#e53e3e,color:#fff
+    style K fill:#dd6b20,color:#fff
+    style N fill:#38a169,color:#fff
+```
+
+### 10.2 数据库初始化重试 (InitWithRetry)
+
+```go
+func InitWithRetry(cfg *models.Config, maxRetries int) error {
+    var lastErr error
+    for i := 0; i < maxRetries; i++ {
+        if err := db.Init(cfg); err == nil {
+            return nil
+        } else {
+            lastErr = err
+            slog.Warn("database init failed, retrying",
+                "attempt", i+1, "max", maxRetries, "error", err)
+            time.Sleep(2 * time.Second)
+        }
+    }
+    return fmt.Errorf("database init failed after %d retries: %w", maxRetries, lastErr)
+}
+```
+
+```mermaid
+sequenceDiagram
+    participant B as Bootstrap
+    participant DB as 数据库
+
+    B->>DB: Init (第 1 次)
+    DB-->>B: 失败 (锁争用)
+    B->>B: 等待 2 秒
+
+    B->>DB: Init (第 2 次)
+    DB-->>B: 失败 (文件锁定)
+    B->>B: 等待 2 秒
+
+    B->>DB: Init (第 3 次)
+    DB-->>B: 失败 (网络抖动)
+    B->>B: 等待 2 秒
+
+    B->>DB: Init (第 4 次)
+    DB-->>B: 成功
+    Note over B,DB: 最多 5 次重试，每次间隔 2 秒<br/>全部失败则返回致命错误
+```
+
+bbolt 数据库的文件锁定语义决定了同一时间只有一个进程可以打开数据库文件。重试机制在以下场景中尤为重要：
+
+- **旧进程关闭中**：旧进程仍在 flush 数据到磁盘，持有文件锁
+- **文件系统抖动**：在容器环境或网络文件系统上，偶尔的文件系统延迟可能导致临时不可用
+- **MongoDB 连接池**：使用 MongoDB 时，连接池需要时间建立初始连接
+
+### 10.3 合并方法检查失败
+
+```mermaid
+flowchart TD
+    A["CheckMergeMethods(cfg, clients)"] --> B["遍历所有仓库组"]
+    B --> C["获取对应平台客户端"]
+    C --> D{"API 调用成功?"}
+    D -->|是| E{"合并策略可用?"}
+    E -->|是| F["记录 OK"]
+    E -->|否| G["收集错误"]
+    D -->|否| G
+    G --> H{存在至少一个错误?}
+    H -->|是| I["ExitOnCheckFailed(err)"]
+    I --> J["slog.Error 记录错误详情"]
+    J --> K["os.Exit(3)"]
+    H -->|否| L["继续 Bootstrap"]
+
+    style K fill:#e53e3e,color:#fff
+```
+
+`os.Exit(3)` 是一个硬性失败——系统无法在合并方法不可知的情况下安全运行。触发场景：
+
+- 平台 API 令牌已过期或无效
+- 平台仓库没有启用所需的合并策略（squash、rebase、merge）
+- 网络无法到达平台 API（防火墙、DNS 解析失败）
+- 平台返回了意外的 API 响应格式
+
+用户需要修正配置后重新启动守护进程。退出码 3 便于外部进程管理器（如 systemd）区分配置错误（退出码 3）和运行时错误（退出码 1）。
+
+### 10.4 Worker 优雅降级
+
+StartWorkers 对 Worker 启动失败采取优雅降级策略——部分 Worker 失败不影响整个系统的运行：
+
+```mermaid
+flowchart TD
+    A["StartWorkers()"] --> B["Queue Manager"]
+    B -->|失败| C["日志 WARN<br/>队列功能不可用<br/>不影响合并"]
+    B -->|成功| D["队列自动合并正常"]
+
+    A --> E["Spam Detector"]
+    E -->|失败| F["日志 WARN<br/>垃圾检测不可用"]
+    E -->|成功| G["垃圾 PR 自动检测"]
+
+    A --> H["Poller"]
+    H -->|失败| I["日志 WARN<br/>PR 轮询不可用"]
+    H -->|成功| J["PR 自动同步"]
+
+    A --> K["Event Consumer"]
+    K -->|失败| L["日志 WARN<br/>事件驱动功能受限<br/>WebUI 仍可用"]
+
+    A --> M["聊天机器人"]
+    M -->|失败| N["日志 WARN<br/>Bot 通知不可用"]
+
+    style C fill:#dd6b20,color:#fff
+    style F fill:#dd6b20,color:#fff
+    style I fill:#dd6b20,color:#fff
+    style L fill:#dd6b20,color:#fff
+    style N fill:#dd6b20,color:#fff
+    style D fill:#38a169,color:#fff
+    style G fill:#38a169,color:#fff
+    style J fill:#38a169,color:#fff
+```
+
+每个 Worker 的失败都是独立的——Queue Manager 失败不会阻止 HTTP 服务器启动，Poller 失败不会影响 Spam Detector 运行。这种隔离设计确保了核心功能（WebUI、API）始终可用。
+
+### 10.5 超时控制与自动恢复
+
+```mermaid
+flowchart LR
+    subgraph 启动阶段 [启动阶段超时]
+        DBInit["数据库初始化<br/>5次 × 2s 重试 = 10s 上限"]
+        DBMigrate["数据库迁移<br/>阻塞等待"]
+        CheckMethod["合并方法检查<br/>API 调用超时 (30s)"]
+        DBInit --> DBMigrate --> CheckMethod
+    end
+
+    subgraph 运行阶段 [运行阶段超时]
+        HTTPRead["HTTP 读超时<br/>默认 30s"]
+        HTTPWrite["HTTP 写超时<br/>默认 30s"]
+        SSEPing["SSE 心跳<br/>30s 间隔"]
+        Shutdown["关闭超时<br/>默认 30s"]
+    end
+
+    subgraph 自动恢复 [自动恢复机制]
+        WHCheck["Webhook 健康检查<br/>2min 周期"]
+        WHCheck -->|检测到不健康| ForcePoll["启用强制轮询"]
+        ForcePoll -->|健康恢复| StopPoll["关闭强制轮询"]
+    end
+```
+
+自动恢复机制的核心是 Webhook 健康检查器：它每 2 分钟检查每个仓库组/平台的 webhook 最后可见时间。如果超过阈值（默认 5 分钟）未收到 webhook，自动启用强制轮询作为故障转移。当 webhook 恢复后，强制轮询自动关闭。
+
+### 10.6 信号处理中的边界情况
+
+```mermaid
+flowchart TD
+    A["收到 SIGINT/SIGTERM"] --> B["SetHealth(false)"]
+    B --> C{"30s 关闭超时内<br/>所有子系统完成?"}
+    C -->|是| D["正常退出 os.Exit(0)"]
+    C -->|否| E["日志 WARN<br/>shutdown timed out"]
+    E --> F["强制退出"]
+
+    B --> G{"关闭过程中收到<br/>第二个信号?"}
+    G -->|是| H["信号 channel 缓存"]
+    H --> I{"shutdownCtx<br/>已超时?"}
+    I -->|是| J["直接 os.Exit(1)"]
+    I -->|否| K["等待原始超时"]
+
+    style D fill:#38a169,color:#fff
+    style F fill:#e53e3e,color:#fff
+    style J fill:#e53e3e,color:#fff
+```
+
+边界情况说明：
+
+- **信号风暴**：信号 channel 容量为 1，连续收到多个信号时多余信号被丢弃——这符合预期，因为第一个信号已触发完整的关闭流程
+- **数据库关闭失败**：`db.Close()` 可能因 bbolt flush 失败而返回错误，但系统仍会继续退出——不阻塞关闭流程
+- **Server.Start 竞态**：HTTP 服务器在独立 goroutine 中启动，如果监听地址冲突，错误通过 channel 传递。如果关闭信号先于错误到达（竞态），错误可能被丢弃——这是可接受的，因为 30s 关闭超时会兜底
+- **双重信号**：如果关闭过程中收到第二个 Ctrl+C，goroutine 可能已经执行到 shutdownCancel()，此时再次取消无副作用
+
+### 10.7 配置热重载错误处理
+
+```mermaid
+sequenceDiagram
+    participant Admin as 管理员
+    participant Handler as SIGHUP Handler
+    participant Loader as config.Load
+    participant Store as config.Store
+
+    Admin->>Handler: kill -HUP <pid>
+    Handler->>Loader: config.Load(ConfigPath)
+    Loader->>Loader: os.ReadFile 读取 TOML
+
+    alt 文件读取失败
+        Loader-->>Handler: 返回错误
+        Handler->>Handler: slog.Error 记录
+        Handler->>Handler: continue (跳过 Store)
+    else TOML 解析失败
+        Loader-->>Handler: 返回解析错误
+        Handler->>Handler: slog.Error 记录
+        Handler->>Handler: continue
+    else 验证失败
+        Loader-->>Handler: 返回验证错误
+        Handler->>Handler: slog.Error 记录
+        Handler->>Handler: continue
+    else 令牌解密失败
+        Loader-->>Handler: 返回解密错误
+        Handler->>Handler: slog.Error 记录
+        Handler->>Handler: continue
+    else 全部成功
+        Loader-->>Handler: 返回新配置
+        Handler->>Store: config.Store(cfg) (原子替换)
+        Handler->>Handler: slog.Info 记录成功
+    end
+
+    Note over Store: atomic.Value.Store — 旧配置完全不受影响<br/>新配置对所有 goroutine 立即可见
+```
+
+配置重载失败时旧配置保持不变——`config.Store` 仅在完整加载、验证、解密全部成功后才会被调用。这种"全部或全无"的模式确保配置更新不会使系统进入不一致状态。即使配置热重载连续失败，系统也会带着启动时的配置继续运行。

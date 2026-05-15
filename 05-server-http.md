@@ -1178,3 +1178,286 @@ graph TD
 3. **操作级中间件**：注册在具体操作子路由组上，按需添加
 
 这种分层设计确保了安全检查无处不在，同时保持了代码的清晰和可维护性。
+
+---
+
+## 中间件设计原理与边界情况
+
+### 1. initCheckMiddleware — 初始化守卫
+
+initCheckMiddleware 的设计遵循"安全失败"原则：在服务器未初始化时，阻止所有非必要流量进入后端处理流程。
+
+**设计原理**：
+- **最小白名单**：仅放行认证（`/api/v1/auth`）、向导（`/wizard`）、健康检查（`/health`）和指标（`/metrics`）等最少路径。不在白名单中的路径在未初始化时全部被拦截——确保攻击者无法在服务器配置完成前访问任何业务 API。
+- **API 与非 API 分离**：API 路径返回 503（`Service Unavailable`），便于负载均衡器自动摘除后端；浏览器路径重定向到向导页面，引导管理员完成首次配置。
+- **配置就绪后零开销**：`config.Current() == nil` 是唯一的开销判断，一旦配置就绪，每次请求仅做一次 nil 检查后放行——无额外内存分配或 I/O 操作。
+
+**边界情况**：
+- 竞态条件：`config.Current()` 检查与后续操作之间理论上存在竞态——同一时刻 Bootstrap 可能在另一个 goroutine 中设置配置。但在实际中，Bootstrap 在 `main()` 中同步执行且 HTTP 服务器在其后启动，因此不存在真正的竞态窗口。
+- 飞书事件回调（`/api/v1/feishu`）在跳过列表中，因为飞书回调可能在服务器初始化之前到达（用户在向导过程中配置飞书）。
+- 如果 wizard 后配置保存失败（磁盘写入错误），`config.Current()` 仍为 nil，系统停留在初始模式，直到配置被正确保存。
+
+### 2. LocaleMiddleware — 语言偏好检测
+
+LocaleMiddleware 的设计重点在于用户偏好持久化和优雅降级。
+
+**设计原理**：
+- **Cookie 优先**：Cookie 代表用户的显式偏好（通过 `POST /api/v1/locale` 设置），优先级高于浏览器自动发送的 `Accept-Language` 头。Cookie 有效期 365 天，用户不必每次访问都重新选择语言。
+- **标准内容协商**：回退到 `Accept-Language` 头时，使用 `i18n.ParseAcceptLanguage()` 实现标准 HTTP 内容协商算法，支持质量值（`q=0.5`）匹配和语言范围（`zh-CN` → `zh`）回退。
+- **请求级隔离**：`i18n.SetLocale()` 修改包级全局变量。虽然这不是 goroutine-safe 的，但在 Gin 的请求处理模型中，单个请求的中间件和处理器在同一 goroutine 中顺序执行，下一个请求不会覆盖当前请求的全局状态——这是同步 HTTP 模型的合理简化。
+
+**边界情况**：
+- 不支持的 Cookie 语言值：`SetLocale` 静默忽略未知语言代码，回退到默认语言（如 `en`）。
+- 缺少 `Accept-Language` 头：部分 CLI 工具（如 curl）不发送此头，此时使用默认语言。
+- Cookie 被浏览器阻止：在隐私模式下或禁用了 Cookie 的浏览器中，每次请求都使用 `Accept-Language` 头检测。
+
+### 3. Logger — 结构化请求日志
+
+Logger 的设计围绕"非侵入式结构化日志记录"展开。
+
+**设计原理**：
+- **后记录模式**：`c.Next()` 在后续中间件和路由处理器全部执行完毕后返回，日志在完整请求生命周期结束时输出——确保日志包含最终状态码和完整延迟。
+- **零敏感数据**：明确不记录请求体（body）和响应体，避免令牌、密码、API Key 等敏感信息在日志系统中暴露。这对 SOC2 等审计合规要求至关重要。
+- **标准化输出**：使用 Go 1.21 标准库 `log/slog` 的键值对格式，而非 Gin 默认的 `fmt.Fprintf` 终端格式。slog 的结构化输出与日志采集系统（Loki、ELK、Datadog）天然兼容。
+
+**边界情况**：
+- 请求被中间件中止（`c.Abort()`）：`c.Next()` 立即返回，日志仍然记录——包括中止时的状态码和部分延迟。
+- 长请求和短请求：30s 超时的下载请求和 1ms 的 API 调用都使用同一 `time.Since(start)` 计算延迟——无需区分处理。
+- `c.ClientIP()` 的准确性：在反向代理后面，`ClientIP()` 可能返回代理 IP 而非真实客户端 IP，需配置 `gin.TrustedProxies` 或 `ForwardedByClientIP`。
+
+### 4. Recovery — Panic 恢复
+
+Recovery 中间件是请求处理安全的最后一道防线。
+
+**设计原理**：
+- **进程隔离**：Go 中未被 recover 的 panic 会导致整个进程崩溃。对于 HTTP 服务器，单个请求的 bug 不应影响整个服务。Recovery 确保每个请求的 panic 被隔离在请求 goroutine 内，转换为 `500 Internal Server Error` 响应。
+- **堆栈追踪**：Gin 的 Recovery 在服务器 stderr 输出完整的 goroutine 堆栈（包括所有 goroutine 的调用链），便于定位崩溃根因。在生产模式下，堆栈输出可能被日志系统捕获。
+- **位置在链前部**：Recovery 是第 4 个中间件，在 Metrics 和 CORS 之后但在 Auth 之前。这确保所有后续中间件和路由处理器中的 panic 都能被捕获。
+
+**边界情况**：
+- **无法恢复的场景**：
+  - 非请求 goroutine 中的 panic（如定时器回调、独立 goroutine 的后台任务）
+  - `os.Exit()` 或 `runtime.Goexit()` 调用
+  - 在 `c.Next()` 调用之后才发生的 panic 且未被子中间件 recover
+- **Recovery 后仍返回 500**：即使 recover 了 panic，客户端收到的永远是 `500` 状态码，且响应体可能为空或包含默认错误信息。
+
+### 5. MetricsMiddleware — 请求指标计数
+
+MetricsMiddleware 是服务可观测性的基石。
+
+**设计原理**：
+- **无锁原子计数**：使用 `sync/atomic.Int64` 而非 `sync.Mutex` 或 channel，实现无锁的并发安全计数。在高并发下（数千 QPS），原子操作比 Mutex 快一个数量级。
+- **指标类型区分**：
+  - `requestCount` 和 `requestDuration`：单调递增计数器（Prometheus `counter` 语义）
+  - `activeRequests`：增减交替（Prometheus `gauge` 语义）
+  - 这种区分符合 Prometheus 指标类型的最佳实践，便于在 Grafana 中使用 `rate()` 和 `avg_over_time()` 等函数。
+- **延迟累积而非直方图**：累积总延迟而非记录分位数分布——这意味着只能计算平均延迟（`duration/count`），无法获得 P50/P99。这是设计权衡：保持实现简单，如果需要分位数可在 Prometheus 端使用 `histogram_quantile` 或升级为 `prometheus/client_golang` 的 Histogram。
+
+**边界情况**：
+- 启动初期：`requestCount = 0` 且 `requestDuration = 0`，平均延迟为 NaN，在 Prometheus 中表现为 `no data`——属于正常启动阶段行为。
+- `atomic.Int64` 溢出：以 10000 QPS 计算，需要约 580 亿年才能溢出，无需担心。
+- 活跃请求数精确性：`activeRequests.Add(-1)` 在 `c.Next()` 返回后执行，确保即使后续中间件 panic 也不会导致计数不匹配——但在 Recovery 提前 abort 的情况下，递减仍在 defer 或 recover 之后执行。
+
+### 6. CORS — 跨域资源共享
+
+CORS 中间件围绕安全性与易用性的平衡设计。
+
+**设计原理**：
+- **双模式设计**：
+  - 通配符模式（`cors_origins = ["*"]`）：响应 `Access-Control-Allow-Origin: *`，适用于开发环境或公开 API
+  - 白名单模式（多个特定 origin）：精确匹配 `Origin` 请求头并回显，适用于生产环境的 WebUI + API 分离部署
+- **预检优化**：`OPTIONS` 请求直接返回 `204 No Content` 并中止中间件链，不进入 RateLimit、AuthMiddleware 等后续处理。`Access-Control-Max-Age: 86400`（24 小时）让浏览器缓存预检结果，大量减少 OPTIONS 请求。
+- **不阻断请求**：当 Origin 不在白名单且非通配符模式时，中间件不设置任何 CORS 头——请求继续进入后续中间件执行，但浏览器因缺少 `Allow-Origin` 响应头而阻止 JS 读取响应。这是浏览器安全策略而非服务器端阻断。
+
+**边界情况**：
+- 空 Origin 头：同源请求（非跨域场景），直接放行。
+- 通配符 + 凭据（Cookie/Authorization）：`Access-Control-Allow-Origin: *` 不能与 `Access-Control-Allow-Credentials: true` 共存（浏览器限制）。如果需要发送 Cookie，必须使用白名单模式。
+- 多 origin 配置中的 `*`：如果配置中第一项为 `"*"`，触发通配符模式，后续特定 origin 被忽略——因为 `allowAll` 在第一个元素时即判定为 true。
+- Max-Age 生效限制：某些浏览器（如 Safari）对 `Access-Control-Max-Age` 有更严格的限制（仅接受 600 秒），实际缓存时长可能短于配置的 86400 秒。
+
+### 7. RateLimit — 每 IP 令牌桶限流
+
+RateLimit 基于令牌桶算法实现每 IP 独立限流。
+
+**设计原理**：
+- **独立桶隔离**：每个客户端 IP 拥有独立的 `rate.Limiter` 实例。恶意客户端只能耗尽自己的配额，不影响其他用户。`sync.Map` 以 IP 字符串为键，实现 O(1) 查找。
+- **令牌桶 vs 滑动窗口**：令牌桶允许突发流量（通过 burst 参数），更适合 Web API 场景——客户端在页面加载时可能并发请求多个资源（如图片、API 数据），然后在用户阅读期间保持静默。
+- **内存安全清理**：独立的 goroutine 每分钟扫描一次 `sync.Map`，清除 `lastSeen` 超过 3 分钟的条目。这防止了在 NAT 环境下大量短寿命 IP 导致的内存泄漏。
+
+**边界情况**：
+- NAT 环境：多用户共享一个公网 IP（如公司出口 NAT），限流可能误伤正常用户。这是 IP 级限流的固有局限——更精确的限流需要在应用层使用 Token/User-ID。
+- `RPS = 0` 且 `Burst = 0`：`rate.NewLimiter(0, 0)` 仍允许每个请求获得一个令牌（Go 标准库的 `rate.Limiter` 保证至少一个令牌的余量），因此不会完全拒绝所有请求——除非是长期持续请求。
+- 被禁用时：`rate_limit_enabled = false` 时此中间件完全不注册，请求路径中完全跳过限流检查。
+
+### 8. AuthMiddleware — JWT / API Key 认证
+
+AuthMiddleware 实现了三层认证降级策略。
+
+**设计原理**：
+- **JWT 优先**：先尝试从 `Authorization: Bearer` 头或 `asika_token` Cookie 中提取 JWT。验证签名、过期时间和黑名单后，将用户名、角色、claims 存入请求上下文。
+- **API Key 回退**：JWT 失败或不存在时，尝试从 `X-API-Key` 头提取 API Key，在数据库中查找匹配的 Key。API Key 支持仓库组和仓库级访问控制，适用于 CI/CD 自动化场景。
+- **未认证降级**：两种方式都失败时，API 请求返回 `401 JSON`（机器可读），浏览器请求重定向到 `/login`（用户友好）。
+
+**边界情况**：
+- JWT 过期后自动降级到 API Key：`ValidateJWT` 返回错误并不意味着请求应被拒绝——API Key 可能仍然有效。这种降级策略的假设是：如果客户端同时提供了有效 JWT 和有效 API Key，JWT 优先；如果 JWT 过期但 API Key 有效，使用 API Key。
+- 黑名单中的 JWT（用户登出后）：`ValidateJWT` 检查黑名单，告知令牌已失效，降级到 API Key。
+- 临时令牌（temp-token）：虽然也是 JWT 格式，但仅在 `RequirePermission` 中间件中特殊处理（从 claims 中读取 permissions 映射），普通的 `AuthMiddleware` 不区分临时令牌和普通令牌。
+- 跳过列表的路径：`/api/v1/auth/*`、`/api/v1/wizard/*`、`/login`、`/wizard`、`/health` 在 AuthMiddleware 中完全跳过——后续的 `RequireAuth` 路由组中间件仍可对子路径启用认证。
+
+### 9. FingerprintMiddleware — HMAC 指纹验证
+
+FingerprintMiddleware 作为可选的辅助认证层增强客户端识别能力。
+
+**设计原理**：
+- **可选且无侵入**：仅在 `cfg.Auth.FingerprintEnabled == true` 时注册。如果未启用指纹认证，中间件完全不存在于链中，零运行时开销。
+- **不阻断原则**：无论指纹令牌是否存在、是否有效，请求不会被拒绝。中间件仅在上下文中设置 `fingerprint_verified` 标记，后续路由处理器或业务逻辑可以选择依据此标记做差异化处理。
+- **双重提取方式**：支持 `X-Fingerprint-Token` 请求头和 `Authorization: Fingerprint` 两种方式，与 JWT 的提取方式保持一致，降低客户端的集成复杂度。
+
+**边界情况**：
+- 配置未启用但请求携带指纹令牌：中间件不注册，令牌被忽略——请求正常通过 AuthMiddleware。
+- 验证失败不记录客户端 IP 之外的详细信息：这是有意设计——避免攻击者通过端点响应差异探测有效指纹格式。失败仅记录 WARN 日志，请求继续放行。
+- 指纹令牌过期：`auth.VerifyFingerprintToken` 返回错误，中间件记录 WARN 后继续放行。
+- 辅助中间件 `fingerprintContextMiddleware()` 必须在指纹验证中间件之前注册——它在上下文中设置 `fingerprint_enabled = true`，供验证中间件使用。
+
+### 路由特定中间件的检查优先级
+
+```mermaid
+flowchart TD
+    subgraph 请求入口
+        REQ["请求"] --> GLOBAL["9 层全局中间件链<br/>按顺序执行完毕"]
+        GLOBAL --> PROTECTED{"路由属于<br/>protected 组?"}
+    end
+
+    subgraph 认证确认层
+        PROTECTED -->|是| RA["RequireAuth<br/>确认 username 上下文存在"]
+        PROTECTED -->|否| SSR{"路由属于<br/>SSR 页面组?"}
+        SSR -->|是| SSRA["SSRAuthRequired<br/>未认证 → 302 重定向 /login"]
+        SSR -->|否| PUBLIC["公开路由<br/>无需认证"]
+    end
+
+    subgraph 角色检查层
+        RA --> ROLE{"RequireRole 或<br/>RequireAnyRole 注册?"}
+        ROLE -->|RequireAnyRole| ANY["检查任一角色匹配<br/>viewer/operator/admin"]
+        ROLE -->|RequireRole| ROL["检查指定角色<br/>如 admin 仅管理员"]
+    end
+
+    subgraph 资源访问层
+        ROLE --> ACCESS{"RequireRepoGroupAccess<br/>RequireRepoAccess<br/>RequireSpaceAccess?"}
+        ACCESS -->|按序执行| RG["RequireRepoGroupAccess<br/>仓库组隔离"]
+        RG --> SP["RequireSpaceAccess<br/>团队空间成员检查"]
+        SP --> RP["RequireRepoAccess<br/>精确 owner/repo 级控制"]
+    end
+
+    subgraph 操作权限层
+        RP --> PERM{"RequirePermission<br/>注册?"}
+        PERM -->|approve| P1["批准操作<br/>POST /:pr_id/approve"]
+        PERM -->|merge| P2["合并操作<br/>POST /:pr_id/rebase"]
+        PERM -->|close| P3["关闭操作<br/>POST /:pr_id/close"]
+        PERM -->|reopen| P4["重新打开<br/>POST /:pr_id/reopen"]
+        PERM -->|spam| P5["垃圾标记<br/>POST /:pr_id/spam"]
+        PERM -->|manage_queue| P6["队列管理<br/>POST /queue/recheck"]
+        PERM -->|revert| P7["回退操作<br/>POST /:pr_id/revert"]
+    end
+
+    PERM --> HANDLER["处理器函数"]
+```
+
+### 令牌桶算法完整流程
+
+```mermaid
+sequenceDiagram
+    participant Client as 客户端 (IP)
+    participant MW as RateLimit 中间件
+    participant SM as sync.Map
+    participant TB as 令牌桶
+    participant Cleaner as 清理 Goroutine
+
+    Client->>MW: 请求到达
+    MW->>MW: ip = c.ClientIP()
+    MW->>SM: visitors.Load(ip)
+
+    alt 首次请求 — 桶不存在
+        SM-->>MW: nil
+        MW->>MW: rate.NewLimiter(r, b)
+        Note over TB: 初始容量 = burst 个令牌
+        MW->>SM: visitors.Store(ip, {limiter, time.Now()})
+    else 已有桶
+        SM-->>MW: visitor 对象
+        MW->>MW: vv.lastSeen = time.Now()
+    end
+
+    MW->>TB: limiter.Allow()
+    alt 桶中有令牌 (true)
+        TB-->>MW: Allow = true
+        Note over TB: 消耗 1 个令牌<br/>剩余: burst-1
+        MW->>Client: c.Next() — 放行
+    else 桶已空 (false)
+        TB-->>MW: Allow = false
+        Note over TB: 无可用令牌<br/>以 r/s 速率补充
+        MW->>Client: 429 Too Many Requests
+        MW->>MW: c.Abort() — 终止链
+    end
+
+    Note over TB: 令牌以 r/s 固定速率补充<br/>桶满时溢出 (不累积)
+    Note over TB: burst = 20, r = 10/s<br/>⇒ 突发 20 请求后降为 10/s
+
+    loop 每分钟
+        Cleaner->>SM: visitors.Range 遍历所有条目
+        SM->>Cleaner: 条目列表
+        loop 每个 visitor
+            Cleaner->>Cleaner: time.Since(lastSeen) > 3min?
+            alt 超过 3 分钟未活跃
+                Cleaner->>SM: visitors.Delete(ip)
+            end
+        end
+    end
+```
+
+### SSE 事件流完整生命周期
+
+```mermaid
+sequenceDiagram
+    participant Client as WebUI 客户端
+    participant Server as HTTP Server
+    participant SSE as SSE Handler
+    participant Bus as Event Bus
+    participant Timer as 心跳定时器 (30s)
+
+    Note over Client,Server: 1. 连接建立
+    Client->>Server: GET /api/v1/events (SSE)
+    Server->>SSE: StreamEvents(c)
+    SSE->>SSE: 设置 SSE 响应头
+    Note right of SSE: Content-Type: text/event-stream<br/>Cache-Control: no-cache<br/>Connection: keep-alive
+    SSE->>Bus: events.Subscribe()
+    Bus-->>SSE: channel (chan Event)
+    SSE->>Client: event: connected<br/>data: {"status":"connected"}
+
+    Note over Client,Server: 2. 运行阶段 (事件推送 + 心跳 + 断开检测)
+
+    par 心跳保活
+        loop 每 30 秒
+            Timer->>SSE: tick
+            SSE->>Client: event: ping<br/>data: {"time":"2026-05-16T12:00:00Z"}
+        end
+    and 事件推送
+        Bus->>SSE: event data (pr_approved)
+        SSE->>Client: event: pr_approved<br/>data: {"id":"123","action":"approved","by":"alice"}
+        Bus->>SSE: event data (pr_merged)
+        SSE->>Client: event: pr_merged<br/>data: {"id":"123","action":"merged","by":"bob"}
+        Bus->>SSE: event data (pr_commented)
+        SSE->>Client: event: pr_commented<br/>data: {"id":"456","action":"commented","by":"charlie"}
+    and 断开检测
+        alt 客户端主动断开
+            Client-->>SSE: TCP 连接关闭
+            SSE->>SSE: c.Request.Context().Done()
+        else 网络超时
+            Note over SSE: 代理/负载均衡器断开
+            SSE->>SSE: c.Request.Context().Done()
+        end
+    end
+
+    Note over Client,Server: 3. 断开清理
+    SSE->>SSE: defer events.Unsubscribe(ch)
+    Bus-->>SSE: 取消订阅
+    SSE->>SSE: return — goroutine 结束
+```

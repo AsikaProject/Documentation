@@ -231,6 +231,276 @@ The daemon requires:
 - Network access to configured platforms
 - Optional: bbolt (default) or MongoDB for persistent storage
 
+## build.sh 的完整构建流水线
+
+```mermaid
+flowchart TD
+    BUILD_SCRIPT["bash build.sh <command>"] --> CMD_SWITCH{Command}
+
+    CMD_SWITCH -->|"build (默认)"| BUILD_FLOW
+    CMD_SWITCH -->|"build-debug"| DEBUG_FLOW
+    CMD_SWITCH -->|"cross"| CROSS_FLOW
+    CMD_SWITCH -->|"dep"| DEP_FLOW
+    CMD_SWITCH -->|"lint"| LINT_FLOW
+    CMD_SWITCH -->|"test"| TEST_FLOW
+    CMD_SWITCH -->|"clean"| CLEAN_FLOW
+    CMD_SWITCH -->|"serve"| SERVE_FLOW
+    CMD_SWITCH -->|"version"| VERSION_FLOW
+
+    subgraph "构建流水线 (build)"
+        BUILD_FLOW --> CHECK[检查 Go/Git 环境]
+        CHECK --> VERSION_GEN[生成版本号<br/>YYYYMMDDSUFFIX-HASH]
+        VERSION_GEN --> GO_BUILD["go build -ldflags<br/>-s -w -X version.Version=..."]
+        GO_BUILD --> BINARIES["生成 asika + asikad"]
+        BINARIES --> STRIP["strip 去除调试符号(可选)"]
+        STRIP --> DONE_BUILD[构建完成]
+    end
+
+    subgraph "调试构建 (build-debug)"
+        DEBUG_FLOW --> VERSION_GEN2[生成版本号]
+        VERSION_GEN2 --> GO_BUILD_DEBUG["go build -ldflags<br/>保留调试符号"]
+        GO_BUILD_DEBUG --> DONE_DEBUG[生成带符号的二进制]
+    end
+
+    subgraph "交叉编译 (cross)"
+        CROSS_FLOW --> MATRIX[平台矩阵]
+        MATRIX --> LINUX_AMD["linux/amd64<br/>GOOS=linux GOARCH=amd64"]
+        MATRIX --> LINUX_ARM["linux/arm64<br/>GOOS=linux GOARCH=arm64"]
+        MATRIX --> DARWIN_AMD["darwin/amd64<br/>GOOS=darwin GOARCH=amd64"]
+        MATRIX --> DARWIN_ARM["darwin/arm64<br/>GOOS=darwin GOARCH=arm64"]
+        MATRIX --> WIN_AMD["windows/amd64<br/>GOOS=windows GOARCH=amd64"]
+        LINUX_AMD --> CROSS_BUILD["并行交叉编译"]
+        LINUX_ARM --> CROSS_BUILD
+        DARWIN_AMD --> CROSS_BUILD
+        DARWIN_ARM --> CROSS_BUILD
+        WIN_AMD --> CROSS_BUILD
+        CROSS_BUILD --> PACKAGE[打包到 dist/ 目录]
+    end
+
+    subgraph "依赖管理 (dep)"
+        DEP_FLOW --> GO_MOD_DOWN["go mod download"]
+        GO_MOD_DOWN --> GO_MOD_TIDY["go mod tidy"]
+        GO_MOD_TIDY --> GO_MOD_VERIFY["go mod verify"]
+    end
+
+    subgraph "代码检查 (lint)"
+        LINT_FLOW --> GO_FMT["go fmt ./..."]
+        GO_FMT --> GO_VET["go vet ./..."]
+    end
+
+    subgraph "测试 (test)"
+        TEST_FLOW --> LINT_FLOW
+        LINT_FLOW --> GO_TEST["go test ./..."]
+    end
+
+    subgraph "清理 (clean)"
+        CLEAN_FLOW --> RM_BIN["rm -f asika asikad"]
+        RM_BIN --> RM_DIST["rm -rf dist/"]
+    end
+
+    subgraph "启动服务 (serve)"
+        SERVE_FLOW --> BUILD_FLOW
+        BUILD_FLOW --> START_DAEMON["./asikad --config config.toml &"]
+    end
+```
+
+build.sh 脚本遵循 shell 脚本的最佳实践：
+- `set -euo pipefail` — 严格模式：任何错误立即退出，未定义变量视为错误
+- 彩色输出 — 使用 `RED`、`GREEN`、`YELLOW`、`CYAN` 等 ANSI 颜色
+- 错误处理 — 关键步骤失败时显示错误信息并退出
+- 辅助函数 — `error()`, `info()`, `success()`, `warn()`, `SU()` 等统一的输出函数
+- 环境检查 — `check_go()` 和 `check_git()` 确保构建环境就绪
+
+## GitHub Actions 6 个 Jobs 的依赖关系
+
+```mermaid
+sequenceDiagram
+    participant TAG as Git Tag: v*
+    participant BUILD as build
+    participant DEB as package-deb
+    participant PKG as package-pkg
+    participant INNO as package-inno
+    participant DOCKER as package-docker
+    participant RELEASE as release
+
+    TAG->>BUILD: 触发 workflow
+    Note over BUILD: 运行在 ubuntu-latest
+    Note over BUILD: 交叉编译 5 个平台二进制
+    BUILD->>BUILD: 输出 version
+    BUILD->>DEB: 上传二进制 artifacts
+    BUILD->>PKG: 上传二进制 artifacts
+    BUILD->>INNO: 上传二进制 artifacts
+    BUILD->>DOCKER: 上传二进制 artifacts
+
+    Note over DEB: 运行在 ubuntu-latest
+    DEB->>DEB: 下载 build 的 artifacts
+    DEB->>DEB: 检出 AsikaProject/pack
+    DEB->>DEB: 运行 package-deb.sh
+    DEB-->>RELEASE: 上传 .deb 包
+
+    Note over PKG: 运行在 macos-latest
+    PKG->>PKG: 下载 build 的 artifacts
+    PKG->>PKG: 检出 AsikaProject/pack
+    PKG->>PKG: 运行 package-pkg.sh
+    PKG-->>RELEASE: 上传 .pkg 包
+
+    Note over INNO: 运行在 windows-latest
+    INNO->>INNO: 下载 build 的 artifacts
+    INNO->>INNO: 检出 AsikaProject/pack
+    INNO->>INNO: 运行 package-inno.sh
+    INNO-->>RELEASE: 上传 -setup.exe
+
+    Note over DOCKER: 运行在 ubuntu-latest
+    DOCKER->>DOCKER: 下载 build 的 artifacts
+    DOCKER->>DOCKER: 检出 AsikaProject/pack
+    DOCKER->>DOCKER: 运行 package-docker.sh
+    DOCKER-->>RELEASE: 推送 Docker 镜像
+
+    Note over RELEASE: 运行在 ubuntu-latest
+    RELEASE->>RELEASE: 聚合所有 artifacts
+    RELEASE->>RELEASE: 下载 ChangeLog.md
+    RELEASE->>RELEASE: 生成 SHA256 校验和
+    RELEASE->>RELEASE: 创建 GitHub Release
+    RELEASE-->>GITHUB: Release 包含所有安装包
+```
+
+整个 CI 流程的关键特点：
+1. **串行依赖**：build 是其他 4 个 packaging job 的前置依赖
+2. **并行打包**：4 个 packaging job 互不依赖，可并行执行
+3. **最终聚合**：release job 等待所有 packaging job 完成后收集制品
+4. **多平台并行构建**：build job 内部通过 for 循环并行编译 5 个平台
+
+## 交叉编译的 5 平台架构
+
+```mermaid
+flowchart TD
+    BUILD_JOB[GitHub Actions: build job] --> SETUP_GO[Setup Go 1.25.0]
+    SETUP_GO --> GET_VERSION[生成版本号]
+    GET_VERSION --> FOR_MATRIX["for 循环:<br/>GOOS in linux,darwin,windows<br/>GOARCH in amd64,arm64"]
+    FOR_MATRIX --> FILTER[过滤无效组合]
+
+    FILTER --> LINUX_AMD64["linux/amd64<br/>GOOS=linux GOARCH=amd64<br/>输出: asikad-linux-amd64"]
+    FILTER --> LINUX_ARM64["linux/arm64<br/>GOOS=linux GOARCH=arm64<br/>输出: asikad-linux-arm64"]
+    FILTER --> DARWIN_AMD64["darwin/amd64<br/>GOOS=darwin GOARCH=amd64<br/>输出: asikad-darwin-amd64"]
+    FILTER --> DARWIN_ARM64["darwin/arm64<br/>GOOS=darwin GOARCH=arm64<br/>输出: asikad-darwin-arm64"]
+    FILTER --> WIN_AMD64["windows/amd64<br/>GOOS=windows GOARCH=amd64<br/>输出: asikad-windows-amd64.exe<br/>注意: 跳过 windows/arm64"]
+
+    LINUX_AMD64 --> COMPILE["go build 交叉编译<br/>-ldflags 注入版本号"]
+    LINUX_ARM64 --> COMPILE
+    DARWIN_AMD64 --> COMPILE
+    DARWIN_ARM64 --> COMPILE
+    WIN_AMD64 --> COMPILE
+
+    COMPILE --> UPLOAD_ARTIFACTS["上传所有二进制为 workflow artifacts"]
+
+    subgraph "生成的文件"
+        A1[asikad-linux-amd64]
+        A2[asika-linux-amd64]
+        A3[asikad-linux-arm64]
+        A4[asika-linux-arm64]
+        A5[asikad-darwin-amd64]
+        A6[asika-darwin-amd64]
+        A7[asikad-darwin-arm64]
+        A8[asika-darwin-arm64]
+        A9[asikad-windows-amd64.exe]
+        A10[asika-windows-amd64.exe]
+    end
+
+    UPLOAD_ARTIFACTS --> A1
+    UPLOAD_ARTIFACTS --> A2
+    UPLOAD_ARTIFACTS --> A3
+    UPLOAD_ARTIFACTS --> A4
+    UPLOAD_ARTIFACTS --> A5
+    UPLOAD_ARTIFACTS --> A6
+    UPLOAD_ARTIFACTS --> A7
+    UPLOAD_ARTIFACTS --> A8
+    UPLOAD_ARTIFACTS --> A9
+    UPLOAD_ARTIFACTS --> A10
+```
+
+交叉编译的关键参数：
+- `LDFLAGS="-s -w -X 'asika/common/version.Version=$TAG'"` — 注入版本号并去除调试信息
+- 跳过组合：`windows/arm64`（共 2×3−1 = 5 个有效组合）
+- 每个平台生成两个二进制：`asika`（CLI）+ `asikad`（Daemon）
+- 输出目录结构：`dist/asika-{os}-{arch}/`（tar.gz 压缩后上传）
+
+## Linux 发行版打包结构详细说明
+
+每个 Linux 平台编译的二进制被压缩为 `asika-linux-{arch}.tar.gz`，解压后包含以下文件：
+
+```
+asika-linux-amd64/
+├── asikad              # Daemon 二进制（主程序）
+├── asika               # CLI 二进制（管理工具）
+├── asikad.service      # systemd 服务单元文件
+├── asikad.openrc       # OpenRC 初始化脚本（Alpine）
+├── asika.1             # CLI 的 man 手册页
+├── asikad.1            # Daemon 的 man 手册页
+├── asika.html          # CLI 的 HTML 文档
+└── asikad.html         # Daemon 的 HTML 文档
+```
+
+**systemd 服务** (`asikad.service`) 使得 asikad 可以作为系统服务管理：
+
+```ini
+[Unit]
+Description=Asika Daemon
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/asikad --config /etc/asika/config.toml
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Docker 镜像构建
+
+Asika 的 Docker 镜像构建在 release pipeline 中由 `package-docker` job 完成：
+
+1. 从 build job 下载 `asikad-linux-amd64` 二进制
+2. 使用 Dockerfile 构建镜像（FROM alpine 或 scratch）
+3. 推送到 Docker Hub `asikaproject/asika`
+
+Docker 镜像的特点：
+- 基于 Alpine Linux 或 scratch（最小基础镜像）
+- 无 CGO 依赖，最大可移植性
+- 公开 Docker Hub 仓库：`asikaproject/asika`
+- 版本标签：`latest` + 具体版本号
+
+## 本地开发环境搭建
+
+完整的本地开发流程：
+
+```bash
+# 1. 克隆仓库
+git clone https://github.com/AsikaProject/asika.git
+cd asika
+
+# 2. 安装 Go 1.25.0+
+# 推荐从 https://go.dev/dl/ 下载
+
+# 3. 下载依赖
+go mod download
+
+# 4. 构建
+bash build.sh build
+
+# 5. 运行测试
+bash build.sh test
+
+# 6. 配置
+# 创建 config.toml（可通过 /wizard 页面生成）
+
+# 7. 启动 daemon
+sudo ./asikad --config /path/to/config.toml
+
+# 8. 使用 CLI
+./asika --help
+```
+
 ## Go Version Requirements
 
 The project requires Go 1.25.0 or later. Key language features used:

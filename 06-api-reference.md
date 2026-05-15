@@ -960,3 +960,893 @@ graph TD
 ---
 
 *本文档基于 `daemon/server/routes.go`（438 行）的实际路由定义。所有端点路径、中间件和权限要求均来自源代码。*
+
+---
+
+## 9. 端点分类过滤层次（三层过滤）
+
+从公开端点到底层操作，所有 API 端点经过三层过滤。以下 mermaid 图展示了完整的分类层次：
+
+```mermaid
+flowchart TD
+    subgraph L1["第一层：是否公开（无需任何认证）"]
+        direction LR
+        Pub1["GET /health"]
+        Pub2["GET /metrics"]
+        Pub3["GET /manifest.json"]
+        Pub4["GET /sw.js"]
+        Pub5["GET /、/wizard、/login"]
+        Pub6["POST /api/v1/auth/login"]
+        Pub7["POST /api/v1/auth/logout"]
+        Pub8["POST /api/v1/locale"]
+        Pub9["GET /api/v1/wizard"]
+        Pub10["POST /api/v1/wizard/step/*"]
+        Pub11["POST /webhook/:repo_group/:platform"]
+        Pub12["POST /api/v1/feishu/event"]
+    end
+
+    L1 --> L2["第二层：需认证（AuthMiddleware + RequireAuth）"]
+
+    subgraph L2_CONTENT["第二层：需 JWT 或 API Key 认证"]
+        direction LR
+        A1["用户管理（admin）"]
+        A2["API Key 管理（admin）"]
+        A3["配置管理（admin）"]
+        A4["PR 操作（viewer+）"]
+        A5["队列管理（viewer+）"]
+        A6["日志 / 同步（viewer+）"]
+        A7["空间管理（viewer+）"]
+        A8["堆栈管理（viewer+）"]
+        A9["指纹 / 临时令牌"]
+        A10["统计数据 / 报告"]
+        A11["SSR 页面"]
+    end
+
+    L2_CONTENT --> L3["第三层：需管理员（RequireRole('admin')）"]
+
+    subgraph L3_CONTENT["第三层：仅 admin 可访问"]
+        direction LR
+        Admin1["POST/PUT/DELETE /users/*"]
+        Admin2["CRUD /apikeys"]
+        Admin3["GET/PUT /config"]
+        Admin4["POST /config/rollback"]
+        Admin5["POST /admin/backup"]
+        Admin6["POST /admin/restore"]
+        Admin7["POST /stale/check"]
+        Admin8["GET /self-update/*"]
+        Admin9["POST /test/notify"]
+        Admin10["空间写操作"]
+        Admin11["PUT /feed/config"]
+    end
+```
+
+**三层过滤对应代码中的三个关键检查点：**
+
+| 过滤层 | 对应代码 | 阻断方式 |
+|--------|---------|----------|
+| 第一层：公开 | `AuthMiddleware` 中的 skipPaths 白名单 | 无条件放行 |
+| 第二层：需认证 | `RequireAuth()` + `AuthMiddleware` | 401 JSON 或 302 重定向 |
+| 第三层：需管理员 | `RequireRole("admin")` | 403 Forbidden |
+
+---
+
+## 10. 请求与响应示例
+
+以下为关键端点的完整请求/响应 JSON 示例，基于 `daemon/handlers/` 中各处理函数的实际代码逻辑。
+
+### 10.1 用户登录
+
+```json
+// POST /api/v1/auth/login
+// 请求
+{
+  "username": "alice",
+  "password": "my-secure-password"
+}
+
+// 响应 200
+{
+  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VybmFtZSI6ImFsaWNlIiwicm9sZSI6Im9wZXJhdG9yIiwiZXhwIjoxNzAwMDAwMDAwLCJpYXQiOjE2OTk5MTM2MDB9.signature",
+  "username": "alice",
+  "role": "operator"
+}
+
+// 错误响应 401
+{
+  "error": "invalid username or password"
+}
+```
+
+### 10.2 获取 PR 列表
+
+```json
+// GET /api/v1/repos/team-a/prs
+// 支持查询参数：?state=open&limit=20&offset=0&sort=updated&order=desc
+
+// 响应 200
+{
+  "total": 42,
+  "prs": [
+    {
+      "id": "pr_abc123",
+      "title": "Fix login button alignment",
+      "author": "bob",
+      "state": "open",
+      "platform": "github",
+      "repo_group": "team-a",
+      "pr_number": 1234,
+      "created_at": "2026-05-15T10:00:00Z",
+      "updated_at": "2026-05-16T08:30:00Z",
+      "labels": ["bug", "frontend"],
+      "mergeable": true,
+      "approvals": 1
+    }
+  ],
+  "page": 1,
+  "page_size": 20
+}
+```
+
+### 10.3 批准 PR（含分配审查者）
+
+```json
+// POST /api/v1/repos/team-a/prs/pr_abc123/approve
+// 请求（无 body）
+
+// 响应 200
+{
+  "message": "PR approved",
+  "pr_id": "pr_abc123",
+  "approver": "alice"
+}
+
+// POST /api/v1/repos/team-a/prs/pr_abc123/assign
+// 请求
+{
+  "reviewers": ["charlie", "dave"]
+}
+
+// 响应 200
+{
+  "message": "reviewers assigned",
+  "pr_id": "pr_abc123",
+  "reviewers": ["charlie", "dave"]
+}
+```
+
+### 10.4 批量操作
+
+```json
+// POST /api/v1/repos/team-a/prs/batch/approve
+// 请求
+{
+  "pr_ids": ["pr_abc123", "pr_def456", "pr_ghi789"]
+}
+
+// 响应 200
+{
+  "message": "batch approve completed",
+  "results": {
+    "pr_abc123": {"status": "approved"},
+    "pr_def456": {"status": "approved"},
+    "pr_ghi789": {"status": "not_found", "error": "PR not found"}
+  },
+  "total": 3,
+  "succeeded": 2,
+  "failed": 1
+}
+
+// POST /api/v1/repos/team-a/prs/batch/close
+// 请求
+{
+  "pr_ids": ["pr_abc123", "pr_def456"]
+}
+
+// 响应 200
+{
+  "message": "batch close completed",
+  "results": {
+    "pr_abc123": {"status": "closed"},
+    "pr_def456": {"status": "already_closed"}
+  },
+  "total": 2,
+  "succeeded": 2,
+  "failed": 0
+}
+
+// POST /api/v1/repos/team-a/prs/batch/label
+// 请求
+{
+  "pr_ids": ["pr_abc123", "pr_def456"],
+  "labels": ["needs-review"],
+  "action": "add"
+}
+
+// 响应 200
+{
+  "message": "labels applied",
+  "total": 2,
+  "failed": 0
+}
+```
+
+### 10.5 定时合并
+
+```json
+// POST /api/v1/repos/team-a/prs/pr_abc123/schedule-merge
+// 请求
+{
+  "schedule_at": "2026-05-16T14:00:00+08:00"
+}
+
+// 响应 200
+{
+  "message": "merge scheduled",
+  "pr_id": "pr_abc123",
+  "scheduled_at": "2026-05-16T14:00:00+08:00"
+}
+```
+
+### 10.6 临时令牌
+
+```json
+// POST /api/v1/auth/temp-token
+// 请求
+{
+  "duration": "30m",
+  "permissions": {
+    "can_approve": true,
+    "can_merge": true
+  }
+}
+
+// 响应 200
+{
+  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VybmFtZSI6ImFsaWNlIiwicm9sZSI6Im9wZXJhdG9yIiwiZXhwIjoxNzAwMDAwMDAwLCJpYXQiOjE2OTk5MTM2MDAsInRlbXAiOnRydWUsInBlcm1pc3Npb25zIjp7ImFwcHJvdmUiOnRydWUsIm1lcmdlIjp0cnVlfX0.signature",
+  "expires_in": 1800,
+  "permissions": {
+    "approve": true,
+    "merge": true
+  }
+}
+
+// 错误响应 400（duration 超过 24 小时）
+{
+  "error": "duration must be between 1 minute and 24 hours"
+}
+```
+
+### 10.7 指纹令牌
+
+```json
+// POST /api/v1/auth/fingerprints
+// 请求（无 body，当前 JWT 用户自动绑定）
+
+// 响应 200
+{
+  "token": "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6:abc123def456...signature",
+  "expires_at": "2026-05-23T10:00:00Z"
+}
+
+// POST /api/v1/auth/fingerprints/verify
+// 请求
+{
+  "token": "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6:abc123def456...signature"
+}
+
+// 响应 200
+{
+  "valid": true,
+  "username": "alice"
+}
+
+// GET /api/v1/auth/fingerprints
+// 响应 200
+{
+  "fingerprints": [
+    {"id": "a1b2c3d4...", "created_at": "2026-05-16T10:00:00Z", "expires_at": "2026-05-23T10:00:00Z"}
+  ]
+}
+```
+
+### 10.8 配置试运行
+
+```json
+// POST /api/v1/config/dry-run
+// 请求
+{
+  "toml": "[server]\nmax_procs = 8\n\n[label_rules]\nrule1 = \"regex:.*\""
+}
+
+// 响应 200
+{
+  "valid": true,
+  "preview": {
+    "server": {"max_procs": 8},
+    "label_rules": {"rule1": "regex:.*"}
+  },
+  "hot_reload_fields": ["server.max_procs", "label_rules"]
+}
+
+// 响应 400（TOML 格式错误）
+{
+  "error": "invalid TOML syntax at line 2: unexpected character"
+}
+```
+
+### 10.9 瓶颈统计
+
+```json
+// GET /api/v1/stats/bottlenecks
+// 响应 200
+{
+  "reopened_prs": [
+    {"id": "pr_001", "title": "Fix auth bug", "reopen_count": 3}
+  ],
+  "long_review_prs": [
+    {"id": "pr_002", "title": "Refactor database layer", "open_hours": 72}
+  ],
+  "stale_prs": [
+    {"id": "pr_003", "title": "Old feature branch", "age_hours": 360}
+  ],
+  "frequently_rejected_prs": [
+    {"id": "pr_004", "title": "New UI components", "rejection_count": 5}
+  ],
+  "p90_lead_time_hours": 48.5,
+  "p95_lead_time_hours": 96.2,
+  "total_prs_analyzed": 150
+}
+```
+
+### 10.10 RSS Feed
+
+```xml
+// GET /api/v1/feed.xml?repo_group=team-a
+// 响应 200 Content-Type: application/rss+xml; charset=utf-8
+
+<rss version="2.0">
+  <channel>
+    <title>Asika PR Feed</title>
+    <link>http://asika.local</link>
+    <description>Asika Pull Request Updates</description>
+    <item>
+      <title>[team-a] PR #1234: Fix login button alignment</title>
+      <link>http://asika.local/repos/team-a/prs/1234</link>
+      <pubDate>Sat, 16 May 2026 08:30:00 GMT</pubDate>
+      <guid>asika-pr-team-a-1234</guid>
+    </item>
+  </channel>
+</rss>
+```
+
+---
+
+## 11. 复杂端点详细说明
+
+### 11.1 批量操作（Batch Operations）
+
+系统提供三种批量 PR 操作端点，均位于 `/api/v1/repos/:repo_group/prs/batch/` 路径下：
+
+| 端点 | 所需权限 | 请求体 | 返回值 |
+|------|---------|--------|--------|
+| `POST /batch/approve` | `approve` | `{"pr_ids": [...]}` | 逐 PR 结果映射 |
+| `POST /batch/close` | `close` | `{"pr_ids": [...]}` | 逐 PR 结果映射 |
+| `POST /batch/label` | viewer（基础） | `{"pr_ids": [...], "labels": [...], "action": "add"|"remove"}` | 总计数 |
+
+**批量操作特点：**
+- **非事务性**：每个 PR 独立处理，部分成功不会回滚已成功的操作
+- **结果映射**：响应中包含逐 PR 的结果，通过 `results` 字段返回每个 PR 的处理状态（成功/失败原因）
+- **错误容忍**：不存在的 PR ID 不会导致整个请求失败，仅在结果中标记 `not_found`
+- **权限统一**：批量端点继承路由组的 `RequireRepoGroupAccess()` + `RequireSpaceAccess()` 检查，所有 PR 必须在同一仓库组内
+- **审计日志**：每个成功操作独立记录审计日志，包含操作者和 PR 信息
+
+### 11.2 PR 堆栈管理
+
+PR 堆栈（Stack）是一组按依赖关系排序的 PR 集合，适用于大型功能拆分为多个递送 PR 的场景。
+
+**数据结构映射：**
+
+```
+Stack
+├── ID (string)          — 唯一标识
+├── Name (string)        — 堆栈名称
+├── Description (string) — 可选描述
+├── CreatedAt (time)
+├── Members ([]StackMember)
+│   ├── PRID (string)    — PR 标识
+│   ├── PRNumber (int)   — PR 编号
+│   ├── Position (int)   — 堆栈中的位置顺序
+│   └── State (string)   — wait / ready / merged / failed
+```
+
+**堆栈同步逻辑（`POST /stacks/repos/:repo_group/prs/:pr_id/sync`）：**
+
+1. 从目标 PR 的 body/description 中提取所有 GitHub/GitLab PR URL
+2. 使用正则 `(?:https?://[^/]+/|#)(\d+)` 匹配 PR 编号
+3. 按编号排序，构建依赖链
+4. 如果已有同名堆栈则更新，否则创建新堆栈
+5. 自动设置每个成员的 `Position` 和初始 `State`
+
+**状态流转：**
+
+```mermaid
+stateDiagram-v2
+    [*] --> wait
+    wait --> ready
+    ready --> merged
+    ready --> failed
+    merged --> [*]
+    failed --> ready
+```
+
+- `wait`：等待前置 PR 合并
+- `ready`：前置条件满足，可合并
+- `merged`：已合并
+- `failed`：合并失败
+
+### 11.3 空间管理（Team Spaces）
+
+空间是组织仓库组的高级抽象，实现多团队隔离。
+
+**空间中的成员角色：**
+
+| 空间角色 | 权限 |
+|---------|------|
+| `space_admin` | 管理空间、管理成员、访问所有关联仓库组 |
+| `space_viewer` | 查看空间信息和仓库组 PR |
+
+**跨空间依赖（Cross-Space Dependencies）：**
+
+当两个不同空间的 PR 存在依赖关系时，使用跨空间依赖机制：
+
+```mermaid
+sequenceDiagram
+    participant Dev as 开发者
+    participant API as API
+    participant SpaceA as 空间 A（frontend）
+    participant SpaceB as 空间 B（backend）
+
+    Dev->>API: POST /cross-space-deps/:source/:target/resolve
+    Note over Dev,API: source=frontend-team/pr-123, target=backend-team/pr-456
+
+    API->>SpaceA: 验证 source PR 存在
+    API->>SpaceB: 验证 target PR 存在
+    API->>API: 创建跨空间依赖记录
+    API-->>Dev: 200 {status: "resolved"}
+
+    Note over SpaceB: 后端 PR 合并后
+    API->>API: 自动解除前端 PR 的阻塞状态
+```
+
+跨空间依赖的三个端点：
+
+| 方法 | 路径 | 用途 |
+|------|------|------|
+| GET | `/api/v1/repos/:repo_group/prs/:pr_id/cross-space-deps` | 列出指定 PR 的所有跨空间依赖 |
+| GET | `/api/v1/cross-space-deps/:source_pr_id/:target_pr_id` | 获取两个 PR 之间的跨空间依赖详情 |
+| POST | `/api/v1/cross-space-deps/:source_pr_id/:target_pr_id/resolve` | 标记跨空间依赖为已解决 |
+
+### 11.4 PR 依赖管理
+
+PR 依赖机制用于管理同一仓库组内 PR 之间的依赖关系。
+
+**依赖三种操作：**
+
+| 操作 | 端点 | 逻辑 |
+|------|------|------|
+| 查询依赖 | `GET /prs/:pr_id/dependencies` | 返回当前 PR 依赖的其他 PR 列表（被阻塞） |
+| 查询被依赖 | `GET /prs/:pr_id/dependents` | 返回依赖当前 PR 的其他 PR 列表（阻塞了谁） |
+| 同步依赖 | `POST /prs/:pr_id/sync-deps` | 重新扫描 PR body 中的 `Depends-On:` 标记并更新依赖关系 |
+
+**依赖解析规则：**
+- 依赖关系的来源是 PR body 中的 `Depends-On: #123` 或 `Depends-On: https://github.com/owner/repo/pull/123`
+- 同一仓库组内的依赖自动识别
+- 跨仓库组依赖则通过跨空间依赖机制处理
+- 循环依赖检测：添加依赖时检查是否形成闭环，如果检测到循环则返回 400 错误
+
+### 11.5 Issue-PR 关联
+
+Issue 和 PR 的关联关系通过 PR body 中的 `Closes #123`、`Fixes #123` 或 `Related to #123` 标记自动建立。
+
+| 端点 | 功能 | 实现细节 |
+|------|------|---------|
+| `GET /issues/:issue_id/prs` | 查询某 Issue 关联的所有 PR | 扫描所有 PR 的 body，匹配 Issue ID |
+| `GET /prs/:pr_id/issues` | 查询某 PR 关联的所有 Issue | 从 PR body 中解析 Issue 引用 |
+| `POST /prs/:pr_id/sync-links` | 手动触发关联同步 | 重新解析 PR body 并更新关联记录 |
+
+### 11.6 PR 模板管理
+
+PR 模板帮助团队标准化 PR 描述格式：
+
+| 端点 | 功能 |
+|------|------|
+| `GET /template` | 获取当前仓库组的 PR 模板（Markdown 格式） |
+| `POST /template/fetch` | 从远程仓库拉取最新的 PR 模板文件（跟随 `.github/PULL_REQUEST_TEMPLATE.md`） |
+| `POST /prs/:pr_id/checklist` | 解析 PR body 中的 checklist 项（`- [ ]` 和 `- [x]`），返回完成比例 |
+
+---
+
+## 12. 路由分组完整层次结构图（基于 gin 路由组视角）
+
+以下 mermaid 图从 `setupRoutes()` 函数的路由组嵌套结构出发，展示所有 API 端点的完整层次：
+
+```mermaid
+graph TD
+    Engine["gin.Engine"] --> Health["GET /health"]
+    Engine --> Metrics["GET /metrics"]
+    Engine --> PProf["/debug/pprof/* (条件)"]
+    Engine --> API["/api/v1"]
+    Engine --> Webhook["POST /webhook/:repo_group/:platform"]
+    Engine --> Feishu["POST /api/v1/feishu/event"]
+    Engine --> RootPages["GET /, /wizard, /login"]
+    Engine --> SSR["SSR 页面组 (SSRAuthRequired)"]
+
+    API --> AuthG["/auth (公开)"]
+    AuthG --> Login["POST /login"]
+    AuthG --> Logout["POST /logout"]
+
+    API --> Locale["POST /locale (公开)"]
+
+    API --> Wizard["/wizard (公开)"]
+    Wizard --> WizGet["GET ''"]
+    Wizard --> WizComplete["POST /step/complete"]
+    Wizard --> WizStep["POST /step/:step"]
+
+    API --> Protected["受保护组 (RequireAuth)"]
+
+    Protected --> APIKeys["/apikeys (admin)"]
+    APIKeys --> AKCreate["POST ''"]
+    APIKeys --> AKList["GET ''"]
+    APIKeys --> AKDel["DELETE /:id"]
+
+    Protected --> UsersG["/users (admin)"]
+    UsersG --> UList["GET ''"]
+    UsersG --> UCreate["POST ''"]
+    UsersG --> UUpdate["PUT /:username"]
+    UsersG --> UDelete["DELETE /:username"]
+
+    Protected --> PRs["/repos/:repo_group/prs (viewer+)"]
+    PRs --> PRBaseOPs["基础操作 (viewer 即可)"]
+    PRBaseOPs --> ListPRs["GET ''"]
+    PRBaseOPs --> SyncPRs["POST /sync"]
+    PRBaseOPs --> GetPR["GET /:pr_id"]
+    PRBaseOPs --> CommentPR["POST /:pr_id/comment"]
+    PRBaseOPs --> BatchLabel["POST /batch/label"]
+    PRs --> PRApprove["批准操作 (approve)"]
+    PRApprove --> Approve["POST /:pr_id/approve"]
+    PRApprove --> BatchApprove["POST /batch/approve"]
+    PRApprove --> Assign["POST /:pr_id/assign"]
+    PRApprove --> COAssign["POST /:pr_id/codeowners-assign"]
+    PRs --> PRClose["关闭操作 (close)"]
+    PRClose --> Close["POST /:pr_id/close"]
+    PRClose --> BatchClose["POST /batch/close"]
+    PRs --> PRReopen["(reopen)"]
+    PRReopen --> Reopen["POST /:pr_id/reopen"]
+    PRs --> PRSpam["(spam)"]
+    PRSpam --> Spam["POST /:pr_id/spam"]
+    PRs --> PRMerge["合并操作 (merge)"]
+    PRMerge --> Rebase["POST /:pr_id/rebase"]
+    PRMerge --> CherryPick["POST /:pr_id/cherry-pick"]
+    PRMerge --> ScheduleMerge["POST /:pr_id/schedule-merge"]
+    PRs --> PRRevert["(revert)"]
+    PRRevert --> Revert["POST /:pr_id/revert"]
+
+    Protected --> Queue["/queue/:repo_group (viewer+)"]
+    Queue --> QGet["GET ''"]
+    Queue --> QRecheck["POST /recheck (manage_queue)"]
+    Queue --> QRebase["POST /rebase (manage_queue)"]
+    Queue --> QClear["DELETE '' (manage_queue)"]
+    Queue --> QRemove["DELETE /:pr_id (manage_queue)"]
+
+    Protected --> Logs["/logs (viewer+)"]
+    Logs --> LGet["GET ''"]
+    Logs --> LExport["GET /export"]
+
+    Protected --> Config["/config (admin)"]
+    Config --> CGet["GET ''"]
+    Config --> CPut["PUT ''"]
+    Config --> CHistory["GET /history"]
+    Config --> CRollback["POST /rollback"]
+    Config --> CDryRun["POST /dry-run"]
+
+    Protected --> Sync["/sync (viewer+)"]
+    Sync --> SyncHist["GET /history"]
+    Sync --> SyncRetry["POST /retry/:sync_id"]
+
+    Protected --> Test["/test (admin)"]
+    Test --> TestNotify["POST /notify"]
+
+    Protected --> Admin["/admin (admin)"]
+    Admin --> Backup["POST /backup"]
+    Admin --> Backups["GET /backups"]
+    Admin --> Restore["POST /restore"]
+
+    Protected --> SelfUpd["/self-update (admin)"]
+    SelfUpd --> SUCheck["GET /check"]
+    SelfUpd --> SURun["GET /run"]
+
+    Protected --> Stale["/stale (admin)"]
+    Stale --> StaleCheck["POST /check"]
+    Stale --> StaleCheckRG["POST /check/:repo_group"]
+    Stale --> StaleUnmark["POST /unmark/:repo_group/:pr_number"]
+
+    Protected --> Spaces["/spaces (viewer+)"]
+    Spaces --> SPList["GET ''"]
+    Spaces --> SPGet["GET /:name"]
+    Spaces --> SPMembers["GET /:name/members"]
+    Spaces --> SPCreate["POST '' (admin)"]
+    Spaces --> SPDelete["DELETE /:name (admin)"]
+    Spaces --> SPRepoGroups["PUT /:name/repo-groups (admin)"]
+    Spaces --> SPAddMember["POST /:name/members (admin)"]
+    Spaces --> SPRemoveMember["DELETE /:name/members/:username (admin)"]
+
+    Protected --> Stacks["/stacks (viewer+)"]
+    Stacks --> SKList["GET ''"]
+    Stacks --> SKGet["GET /:id"]
+    Stacks --> SKCreate["POST '' (merge)"]
+    Stacks --> SKDelete["DELETE /:id (merge)"]
+    Stacks --> SKAddMember["POST /:id/members (merge)"]
+    Stacks --> SKRemoveMember["DELETE /:id/members/:pr_id (merge)"]
+    Stacks --> SKUpdateState["PUT /:id/members/:pr_id/state (merge)"]
+    Stacks --> SKSync["POST /repos/:repo_group/prs/:pr_id/sync (merge)"]
+
+    Protected --> Feed["/feed (admin)"]
+    Feed --> FGetConfig["GET /config"]
+    Feed --> FPutConfig["PUT /config"]
+
+    Protected --> FP["/auth/fingerprints"]
+    FP --> FPRegister["POST ''"]
+    FP --> FPVerify["POST /verify"]
+    FP --> FPList["GET ''"]
+    FP --> FPRevoke["DELETE /:id"]
+    FP --> FPRevokeAll["DELETE ''"]
+
+    Protected --> Extras["其他端点"]
+    Extras --> Stats["GET /stats"]
+    Extras --> TeamStats["GET /stats/team"]
+    Extras --> Bottlenecks["GET /stats/bottlenecks"]
+    Extras --> Reports["GET /reports"]
+    Extras --> Usage["GET /usage"]
+    Extras --> Audit["GET /audit (HTML)"]
+    Extras --> Events["GET /events (SSE)"]
+    Extras --> WebhookHealth["GET /webhooks/health"]
+    Extras --> FeedXML["GET /feed.xml"]
+    Extras --> TempToken["POST /auth/temp-token"]
+    Extras --> NotifPrefs["GET/PUT /users/:username/notifications"]
+
+    Protected --> IssueLinks["Issue-PR 关联"]
+    IssueLinks --> ILIssue["GET /repos/:repo_group/issues/:issue_id/prs"]
+    IssueLinks --> ILPR["GET /repos/:repo_group/prs/:pr_id/issues"]
+    IssueLinks --> ILSync["POST /repos/:repo_group/prs/:pr_id/sync-links"]
+
+    Protected --> PRTemplates["PR 模板"]
+    PRTemplates --> PTGet["GET /repos/:repo_group/template"]
+    PRTemplates --> PTFetch["POST /repos/:repo_group/template/fetch"]
+    PRTemplates --> PTChecklist["POST /repos/:repo_group/prs/:pr_id/checklist"]
+
+    Protected --> PRDeps["PR 依赖"]
+    PRDeps --> Deps["GET /repos/:repo_group/prs/:pr_id/dependencies"]
+    PRDeps --> Dependents["GET /repos/:repo_group/prs/:pr_id/dependents"]
+    PRDeps --> DepsSync["POST /repos/:repo_group/prs/:pr_id/sync-deps"]
+
+    Protected --> CrossSpace["跨空间依赖"]
+    CrossSpace --> CSList["GET /repos/:repo_group/prs/:pr_id/cross-space-deps"]
+    CrossSpace --> CSGet["GET /cross-space-deps/:source/:target"]
+    CrossSpace --> CSResolve["POST /cross-space-deps/:source/:target/resolve"]
+```
+
+---
+
+## 13. 端点索引（按 HTTP 方法分组）
+
+以下索引按 HTTP 方法对全部 ~135 个端点进行归类，便于快速查找：
+
+### GET 请求（~50 个）
+
+| 路径 | 认证 | 权限 |
+|------|------|------|
+| `/health` | 公开 | — |
+| `/metrics` | 公开 | — |
+| `/manifest.json` | 公开 | — |
+| `/sw.js` | 公开 | — |
+| `/` | 公开 | — |
+| `/wizard` | 公开 | — |
+| `/login` | 公开 | — |
+| `/api/v1/wizard` | 公开 | — |
+| `/api/v1/apikeys` | JWT | admin |
+| `/api/v1/users` | JWT | admin |
+| `/api/v1/repos/:repo_group/prs` | JWT/API Key | viewer+ + RGAccess + SpaceAccess |
+| `/api/v1/repos/:repo_group/prs/:pr_id` | JWT/API Key | viewer+ + RGAccess + SpaceAccess |
+| `/api/v1/queue/:repo_group` | JWT/API Key | viewer+ + RGAccess |
+| `/api/v1/logs` | JWT | viewer+ |
+| `/api/v1/logs/export` | JWT | viewer+ |
+| `/api/v1/config` | JWT | admin |
+| `/api/v1/config/history` | JWT | admin |
+| `/api/v1/stats` | JWT | 登录 |
+| `/api/v1/stats/team` | JWT | 登录 |
+| `/api/v1/stats/bottlenecks` | JWT | 登录 |
+| `/api/v1/reports` | JWT | 登录 |
+| `/api/v1/usage` | JWT | 登录 |
+| `/api/v1/audit` | JWT | 登录 |
+| `/api/v1/sync/history` | JWT | viewer+ |
+| `/api/v1/spaces` | JWT | viewer+ |
+| `/api/v1/spaces/:name` | JWT | viewer+ |
+| `/api/v1/spaces/:name/members` | JWT | viewer+ |
+| `/api/v1/stacks` | JWT | viewer+ |
+| `/api/v1/stacks/:id` | JWT | viewer+ |
+| `/api/v1/auth/fingerprints` | JWT | 登录 |
+| `/api/v1/feed.xml` | JWT | 登录 |
+| `/api/v1/feed/config` | JWT | admin |
+| `/api/v1/admin/backups` | JWT | admin |
+| `/api/v1/self-update/check` | JWT | admin |
+| `/api/v1/self-update/run` | JWT | admin |
+| `/api/v1/events` | JWT | 登录 |
+| `/api/v1/webhooks/health` | JWT | 登录 |
+| `/api/v1/users/:username/notifications` | JWT | 登录 |
+| 6 个 SSR GET 页面 | JWT | SSRAuthRequired |
+
+### POST 请求（~35 个）
+
+| 路径 | 认证 | 权限 |
+|------|------|------|
+| `/api/v1/auth/login` | 公开 | — |
+| `/api/v1/auth/logout` | 公开 | — |
+| `/api/v1/locale` | 公开 | — |
+| `/api/v1/wizard/step/complete` | 公开 | — |
+| `/api/v1/wizard/step/:step` | 公开 | — |
+| `/webhook/:repo_group/:platform` | 公开 | 签名验证 |
+| `/api/v1/feishu/event` | 公开 | — |
+| `/api/v1/apikeys` | JWT | admin |
+| `/api/v1/users` | JWT | admin |
+| 10+ 个 PR 操作 POST | JWT/API Key | 各权限要求 |
+| 3 个队列管理 POST | JWT/API Key | manage_queue |
+| `/api/v1/config/rollback` | JWT | admin |
+| `/api/v1/config/dry-run` | JWT | admin |
+| `/api/v1/sync/retry/:sync_id` | JWT | viewer+ |
+| `/api/v1/spaces` | JWT | admin |
+| `/api/v1/spaces/:name/members` | JWT | admin |
+| 6 个堆栈操作 POST | JWT | merge |
+| `/api/v1/stale/check` | JWT | admin |
+| `/api/v1/admin/backup` | JWT | admin |
+| `/api/v1/admin/restore` | JWT | admin |
+| `/api/v1/test/notify` | JWT | admin |
+| `/api/v1/auth/temp-token` | JWT | 登录 |
+| `/api/v1/auth/fingerprints` | JWT | 登录 |
+| `/api/v1/auth/fingerprints/verify` | JWT | 登录 |
+| Issue-PR 同步 | JWT | 登录 |
+| PR 模板 fetch | JWT | 登录 |
+| PR checklist | JWT | 登录 |
+| 依赖同步 | JWT | 登录 |
+| 跨空间依赖 resolve | JWT | 登录 |
+
+### PUT 请求（~6 个）
+
+| 路径 | 认证 | 权限 |
+|------|------|------|
+| `/api/v1/users/:username` | JWT | admin |
+| `/api/v1/config` | JWT | admin |
+| `/api/v1/users/:username/notifications` | JWT | 登录 |
+| `/api/v1/spaces/:name/repo-groups` | JWT | admin |
+| `/api/v1/stacks/:id/members/:pr_id/state` | JWT | merge |
+| `/api/v1/feed/config` | JWT | admin |
+
+### DELETE 请求（~10 个）
+
+| 路径 | 认证 | 权限 |
+|------|------|------|
+| `/api/v1/apikeys/:id` | JWT | admin |
+| `/api/v1/users/:username` | JWT | admin |
+| `/api/v1/queue/:repo_group` | JWT/API Key | manage_queue |
+| `/api/v1/queue/:repo_group/:pr_id` | JWT/API Key | manage_queue |
+| `/api/v1/spaces/:name` | JWT | admin |
+| `/api/v1/spaces/:name/members/:username` | JWT | admin |
+| `/api/v1/stacks/:id` | JWT | merge |
+| `/api/v1/stacks/:id/members/:pr_id` | JWT | merge |
+| `/api/v1/auth/fingerprints/:id` | JWT | 登录 |
+| `/api/v1/auth/fingerprints` | JWT | 登录 |
+
+---
+
+## 14. 端点与处理函数映射
+
+以下表格将每个路由端点映射到其在 `daemon/handlers/` 包中的具体 Go 函数：
+
+| 端点路径 | 处理函数 | 源文件 |
+|---------|---------|--------|
+| `GET /health` | `healthHandler` | server/handlers.go |
+| `GET /metrics` | `metricsHandler` | server/handlers.go |
+| `POST /api/v1/auth/login` | `handlers.Login` | handlers/auth.go |
+| `POST /api/v1/auth/logout` | `handlers.Logout` | handlers/auth.go |
+| `POST /api/v1/locale` | `handlers.SetLocale` | handlers/locale.go |
+| `GET /api/v1/wizard` | `handlers.GetWizardSteps` | handlers/wizard.go |
+| `POST /api/v1/wizard/step/complete` | `handlers.CompleteWizard` | handlers/wizard.go |
+| `POST /api/v1/wizard/step/:step` | `handlers.SubmitWizardStep` | handlers/wizard.go |
+| `POST /api/v1/apikeys` | `handlers.CreateAPIKey` | handlers/apikeys.go |
+| `GET /api/v1/apikeys` | `handlers.ListAPIKeys` | handlers/apikeys.go |
+| `DELETE /api/v1/apikeys/:id` | `handlers.RevokeAPIKey` | handlers/apikeys.go |
+| `POST/PUT/DELETE /api/v1/users/*` | User CRUD | handlers/users.go |
+| `GET /api/v1/repos/:repo_group/prs` | `handlers.ListPRs` | handlers/prs.go |
+| `POST /api/v1/repos/:repo_group/prs/sync` | `handlers.ListPRs`（同 handler） | handlers/prs.go |
+| `GET /api/v1/repos/:repo_group/prs/:pr_id` | `handlers.GetPR` | handlers/prs.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/comment` | `handlers.CommentPR` | handlers/pr/comment.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/approve` | `handlers.ApprovePR` | handlers/pr/approve.go |
+| `POST /api/v1/repos/:repo_group/prs:/batch/approve` | `handlers.BatchApprovePR` | handlers/pr/approve.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/close` | `handlers.ClosePR` | handlers/pr/close.go |
+| `POST /api/v1/repos/:repo_group/prs/batch/close` | `handlers.BatchClosePR` | handlers/pr/close.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/reopen` | `handlers.ReopenPR` | handlers/pr/reopen.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/spam` | `handlers.MarkSpam` | handlers/pr/spam.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/rebase` | `handlers.RebaseSinglePR` | handlers/rebase.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/cherry-pick` | `handlers.CherryPickSinglePR` | handlers/rebase.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/schedule-merge` | `handlers.ScheduleMerge` | handlers/pr/schedule.go |
+| `POST /api/v1/repos/:repo_group/prs/:pr_id/revert` | `handlers.RevertPR` | handlers/revert.go |
+| `POST /api/v1/repos/:repo_group/prs/batch/label` | `handlers.BatchLabelPR` | handlers/pr/label.go |
+| `POST /assign` | `handlers.AssignReviewers` | handlers/assign.go |
+| `POST /codeowners-assign` | `handlers.TriggerCodeOwnersAssign` | handlers/assign.go |
+| `GET /api/v1/queue/:repo_group` | `handlers.GetQueue` | handlers/queue.go |
+| `POST /api/v1/queue/:repo_group/recheck` | `handlers.RecheckQueue` | handlers/queue.go |
+| `POST /api/v1/queue/:repo_group/rebase` | `handlers.RebaseQueue` | handlers/queue.go |
+| `DELETE /api/v1/queue/:repo_group` | `handlers.ClearQueue` | handlers/queue.go |
+| `DELETE /api/v1/queue/:repo_group/:pr_id` | `handlers.RemoveFromQueue` | handlers/queue.go |
+| `GET/PUT /api/v1/config` | `handlers.GetConfig` / `handlers.UpdateConfig` | handlers/config.go |
+| `GET /api/v1/config/history` | `handlers.GetConfigHistory` | handlers/config.go |
+| `POST /api/v1/config/rollback` | `handlers.RollbackConfig` | handlers/config.go |
+| `POST /api/v1/config/dry-run` | `handlers.DryRunConfig` | handlers/config.go |
+| `GET /api/v1/stats` | `handlers.GetStats` | handlers/stats.go |
+| `GET /api/v1/stats/team` | `handlers.GetTeamStats` | handlers/stats.go |
+| `GET /api/v1/stats/bottlenecks` | `handlers.GetBottleneckStats` | handlers/stats.go |
+| `GET /api/v1/events` | `handlers.StreamEvents` | handlers/events.go |
+| `GET /api/v1/feed.xml` | `handlers.GetFeed` | handlers/feed.go |
+| `GET/PUT /api/v1/feed/config` | `handlers.GetFeedConfig` / `handlers.UpdateFeedConfig` | handlers/feed.go |
+| `POST /api/v1/auth/temp-token` | `handlers.CreateTempToken` | handlers/auth.go |
+| 指纹端点 | 5 个 handler | handlers/fingerprint.go |
+| 空间端点 | 8 个 handler | handlers/spaces.go |
+| 堆栈端点 | 8 个 handler | handlers/pr_stacks.go |
+| 同步端点 | 2 个 handler | handlers/sync.go |
+| 备份端点 | 3 个 handler | handlers/backup.go |
+| 自更新端点 | 2 个 handler | handlers/selfupdate.go |
+| 陈旧 PR 端点 | 3 个 handler | handlers/stale.go |
+| Issue-PR 关联端点 | 3 个 handler | handlers/issue_links.go |
+| PR 模板端点 | 3 个 handler | handlers/pr_templates.go |
+| PR 依赖端点 | 3 个 handler | handlers/pr_deps.go |
+| 跨空间依赖端点 | 3 个 handler | handlers/cross_space.go |
+| Webhook 端点 | `webhook.WebhookHandler` | handlers/webhook/ |
+| 飞书端点 | `feishu.FeishuEventHandler` | platform/feishu/ |
+
+---
+
+## 15. 速率限制与安全策略
+
+### RateLimit 中间件
+
+可选中间件，在配置中启用 `server.rate_limit` 后生效：
+
+- 算法：**令牌桶**（Token Bucket）
+- 每 IP 独立桶，默认容量 100 令牌
+- 每秒补充速率可配置（默认 10/s）
+- 超过限制时返回 429 Too Many Requests
+- 绕过：本地回环地址（127.0.0.1, ::1）不限制
+
+### 请求体大小限制
+
+| 端点类型 | 限制 |
+|---------|------|
+| Webhook 接收 | 1MB（`MaxBytesReader`） |
+| 配置更新 | 1MB |
+| 其余 API | 默认 32KB（gin 默认） |
+
+### CORS 配置
+
+全局 CORS 中间件允许的配置参数：
+
+- `AllowedOrigins`：可跨域来源（默认 `*`）
+- `AllowedMethods`：GET, POST, PUT, DELETE, OPTIONS
+- `AllowedHeaders`：Authorization, X-API-Key, X-Fingerprint-Token, Content-Type
+- `MaxAge`：预检请求缓存时间
+
+### 安全响应头
+
+所有响应自动包含以下安全头：
+
+- `X-Content-Type-Options: nosniff`
+- `X-Frame-Options: DENY`
+- `Content-Security-Policy: default-src 'self'`

@@ -4,6 +4,61 @@
 
 Asika 的事件系统采用**发布-订阅**架构，通过全局事件总线（Event Bus）在系统各组件之间传递异步事件。事件消费者（Event Consumer）从总线读取事件，经由分发器（Dispatcher）路由到动态工作池（Worker Pool），再由序列化写入 Actor（Writer Actor）持久化到 bbolt 数据库。这套架构实现了事件驱动、异步解耦、自适应并发和串行无竞争写入。
 
+### 完整数据管道
+
+```
+┌──────────┐   ┌───────────────────┐   ┌──────────────────┐   ┌──────────────────┐   ┌────────────────┐   ┌──────────┐
+│ Publisher │──▶│ Event Bus (Bus)  │──▶│ Event Dispatcher │──▶│  Worker Pool     │──▶│  Writer Actor  │──▶│  bbolt   │
+│ (Webhook) │   │ subscribers[]    │   │ single goroutine │   │  min=2 max=8     │   │  buffer=256    │   │   DB     │
+│ (Poller)  │   │ cap=100 per chan │   │ panic recover    │   │  dynamic scaling │   │  single writer  │   │          │
+│ (Syncer)  │   │ non-blocking     │   │                  │   │  cooldown=30s    │   │  panic x3 max   │   │          │
+└──────────┘   └───────────────────┘   └──────────────────┘   └──────────────────┘   └────────────────┘   └──────────┘
+```
+
+```mermaid
+graph LR
+    subgraph 事件源
+        WH[Webhook]
+        PO[Poller]
+        SD[SpamDetector]
+        SY[Syncer]
+    end
+    subgraph 事件总线
+        EB[Event Bus<br/>cap=100<br/>非阻塞广播]
+    end
+    subgraph 消费层
+        DISP[Event Dispatcher<br/>1 goroutine]
+        WP[Worker Pool<br/>2-8 workers]
+    end
+    subgraph 写入层
+        WA[Writer Actor<br/>buffer=256<br/>串行化写入]
+    end
+    subgraph 存储
+        DB[bbolt]
+    end
+    WH -->|Publish| EB
+    PO -->|Publish| EB
+    SD -->|Publish| EB
+    SY -->|Publish| EB
+    EB -->|Subscribe ch| DISP
+    DISP -->|Submit| WP
+    WP -->|writeRequest| WA
+    WA -->|PutPRWithIndex| DB
+    style EB fill:#4a90d9,color:#fff
+    style DISP fill:#7b68ee,color:#fff
+    style WP fill:#2ecc71,color:#fff
+    style WA fill:#e74c3c,color:#fff
+    style DB fill:#95a5a6,color:#fff
+```
+
+管道每一层的职责：
+- **事件源层**：Webhook 处理器、定时轮询器(Poller)、垃圾检测器(SpamDetector)、跨平台同步器(Syncer) 通过 `events.Publish()` 向总线投递事件
+- **事件总线层**：维护订阅者 channel 列表，每个 channel 容量 100；非阻塞发送保证慢消费者不影响系统
+- **消费层**：Event Dispatcher 单 goroutine 专职读取 channel，按事件类型路由到 Worker Pool
+- **工作池层**：自适应缩放的工作 goroutine 池，并发执行业务 handler
+- **写入层**：Writer Actor 单 goroutine 串行化处理所有 bbolt 写入，消除写竞争
+- **存储层**：bbolt 键值数据库，存储 PR 记录和索引
+
 ---
 
 ## 一、事件总线
@@ -95,6 +150,85 @@ type Event struct {
 | `EventTagPushed` | `tag_pushed` | 标签推送 | 暂无独立 handler |
 
 辅助函数 `PublishPR()` 封装了创建 `Event` 并发布的常用模式，自动设置 `Timestamp`。
+
+### 1.6 Subscribe/Publish 内部机制
+
+```mermaid
+sequenceDiagram
+    participant SubA as 订阅者 A<br/>Feed Subscriber
+    participant SubB as 订阅者 B<br/>Event Consumer
+    participant Bus as Event Bus<br/>globalBus
+    participant Pub as 发布者<br/>Webhook/Poller
+
+    Note over Bus: Init() 创建空 subscribers 列表
+
+    SubA->>Bus: Subscribe() <br/>ch = make(chan Event, 100)
+    Bus-->>SubA: return ch
+    Note over Bus: subscribers = [chA]
+
+    SubB->>Bus: Subscribe() <br/>ch = make(chan Event, 100)
+    Bus-->>SubB: return ch
+    Note over Bus: subscribers = [chA, chB]
+
+    Pub->>Bus: Publish(event)
+    Note over Bus: mu.RLock()<br/>遍历 subscribers
+    Bus->>SubA: chA <- event (select)
+    Bus->>SubB: chB <- event (select)
+    Note over Bus: mu.RUnlock()
+
+    SubA-->>Bus: chA 已满? → default: log warn "event dropped"
+    SubB-->>Bus: chB 接收成功
+
+    Pub->>Bus: PublishPR(pr_opened, ...)
+    Note over Bus: 构造 Event{Type, RepoGroup, Platform, PR, Timestamp, Payload}<br/>调用 Publish()
+```
+
+关键设计细节：
+1. **读锁广播**：`Publish()` 使用 `RLock`，允许多个发布者同时发送
+2. **select-default 模式**：每个 channel 的发送使用非阻塞 select，channel 满时走 default 分支
+3. **丢弃记录**：丢弃事件时记录 `slog.Warn("event dropped", "event_type", ...)`，便于运维发现慢消费者
+4. **取消订阅**：`Unsubscribe()` 通过指针比较找到对应 channel 并从切片中删除，时间复杂度 O(n)
+5. **无消息持久化**：事件总线完全基于内存，进程重启后事件丢失——这是有意设计，关键状态由 bbolt 持久化
+
+### 1.7 16 种事件类型的触发场景详解
+
+事件类型覆盖了 PR 的完整生命周期、系统内部事件和代码管理操作：
+
+**PR 生命周期事件**（6 种）：
+
+| 事件 | 触发场景 | 发布者 | 消费者行为 |
+|------|---------|--------|-----------|
+| `pr_opened` | 用户创建新 PR；Webhook 推送 `pull_request.opened`；Poller 首次发现 PR | Webhook/Poller | 生成 UUID、写入 DB、启动 Labeler + Reviewer + 链接解析 |
+| `pr_closed` | 用户关闭 PR 未合并；Webhook `pull_request.closed` 且 merged=false | Webhook/Poller | 设置 State=closed、更新事件历史、写入 DB |
+| `pr_merged` | PR 被合并；Webhook `pull_request.closed` 且 merged=true | Webhook/Poller | 设置 State=merged、触发 Cross-Platform Syncer、通知跨空间依赖 |
+| `pr_reopened` | 关闭的 PR 重新打开；Webhook `pull_request.reopened`；管理员从垃圾状态恢复 | Webhook/Poller/P管理员 | 重置 State=open、清除 SpamFlag、重新触发同步 |
+| `pr_approved` | PR 获得审批；Webhook `pull_request_review.submitted` 且 state=approved | Webhook | 将 PR 加入合并队列 `queue.AddToQueue()` |
+| `pr_labeled` | 标签被添加/修改；Webhook `pull_request.labeled` | Webhook/Labeler | 提取标签名、更新 PR 标签列表（去重）、写入 DB |
+
+**同步与系统事件**（4 种）：
+
+| 事件 | 触发场景 | 发布者 | 消费者行为 |
+|------|---------|--------|-----------|
+| `sync_completed` | 跨平台同步成功完成 | Syncer | 仅记录 INFO 日志 |
+| `sync_failed` | 跨平台同步失败（网络/API 错误） | Syncer | 仅记录 ERROR 日志 |
+| `spam_detected` | SpamDetector 检测到垃圾 PR（标题关键词匹配/作者频率超限） | SpamDetector | 标记 SpamFlag=true、异步关闭远程 PR、发送通知 |
+| `pr_reverted` | PR 变更被回退 | Syncer | 预留 handler，当前仅记录日志 |
+
+**代码库操作事件**（4 种）：
+
+| 事件 | 触发场景 | 发布者 | 消费者行为 |
+|------|---------|--------|-----------|
+| `branch_deleted` | 分支被删除（webhook/手动） | Webhook | 异步同步分支删除到所有目标平台 |
+| `branch_pushed` | 分支推送新提交 | Webhook | 暂无独立 handler（预留） |
+| `tag_pushed` | 标签被推送 | Webhook | 暂无独立 handler（预留） |
+| `pr_synced` | PR 数据同步完成 | Syncer | 暂无独立 handler（预留） |
+
+**互动与通知事件**（2 种）：
+
+| 事件 | 触发场景 | 发布者 | 消费者行为 |
+|------|---------|--------|-----------|
+| `pr_comment` | PR 上收到评论；Webhook `issue_comment.created` | Webhook | 解析 Chat-Ops 命令、路由到对应处理函数、回复结果 |
+| `notification_escalated` | 审批超时未完成，通知升级到更高层级 | Escalation Worker | 暂无独立 handler（预留） |
 
 ---
 
@@ -208,7 +342,53 @@ func (c *Consumer) dispatch(event events.Event) {
 - EventSyncCompleted 和 EventSyncFailed 直接在 dispatch 中日志记录，不提交到池
 - 每个 handler 以闭包形式捕获 event
 
-### 2.5 各 Handler 详细行为
+### 2.5 Dispatch 事件路由流程
+
+```mermaid
+flowchart TD
+    A[dispatch(event)] --> B{event.Type?}
+    
+    B -->|pr_opened| C[Submit → handlePROpened]
+    B -->|pr_closed| D[Submit → handlePRClosed]
+    B -->|pr_merged| E[Submit → handlePRMerged]
+    B -->|pr_approved| F[Submit → handlePRApproved]
+    B -->|pr_reopened| G[Submit → handlePRReopened]
+    B -->|pr_reverted| H[Submit → handlePRReverted]
+    B -->|spam_detected| I[Submit → handleSpamDetected]
+    B -->|pr_comment| J[Submit → handlePRComment]
+    B -->|pr_labeled| K[Submit → handlePRLabeled]
+    B -->|branch_deleted| L[Submit → handleBranchDeleted]
+    B -->|sync_completed| M[日志记录: sync completed]
+    B -->|sync_failed| N[日志记录: sync failed]
+    B -->|其他| O[无操作<br/>pr_synced/notification_escalated<br/>branch_pushed/tag_pushed]
+
+    C --> P[Worker Pool 执行]
+    D --> P
+    E --> P
+    F --> P
+    G --> P
+    H --> P
+    I --> P
+    J --> P
+    K --> P
+    L --> P
+    
+    M --> Q[不提交 Worker Pool]
+    N --> Q
+
+    style A fill:#7b68ee,color:#fff
+    style B fill:#f39c12,color:#fff
+    style P fill:#2ecc71,color:#fff
+    style Q fill:#95a5a6,color:#fff
+```
+
+路由规则说明：
+- **同步事件**（`sync_completed`、`sync_failed`）直接在 dispatch goroutine 中记录日志，不占用 Worker Pool 资源
+- **预留事件**（`pr_synced`、`notification_escalated`、`branch_pushed`、`tag_pushed`）当前无 handler，不会提交到 Worker Pool
+- **所有其他事件**通过 `c.workers.Submit(func())` 异步提交，dispatch goroutine 立即返回
+- Worker Pool 的 task channel 提供天然背压——当池满时 dispatch 仍然可以继续读取 channel
+
+### 2.6 各 Handler 详细行为
 
 #### handlePROpened
 1. 为 PR 生成 UUID（如果为空）
@@ -643,7 +823,81 @@ func (w *syncRecordWriter) WriteSyncRecord(recordID string, data []byte) error {
 
 这样 Syncer 的同步记录也通过同一串行通道写入 db，避免 Syncer 的 goroutine 直接操作 bbolt。
 
-### 3.5 完整事件处理链路
+### 3.5 Writer Actor Panic 恢复机制
+
+Writer Actor 的 `run()` 方法包含两层 panic 恢复，确保在发生意外崩溃时系统能自动恢复：
+
+```mermaid
+sequenceDiagram
+    participant Handler as Worker Handler
+    participant WA as Writer Actor (run goroutine)
+    participant DB as bbolt
+
+    Note over WA: restarts = 0
+
+    Handler->>WA: write(key, data, ...)
+    WA->>DB: PutPRWithIndex(...)
+    DB-->>WA: PANIC! (bbolt 写入异常)
+    WA->>WA: defer recover() 捕获 panic
+    Note over WA: restarts=0 < 3 → 重启
+    WA->>WA: restarts++ → restarts=1
+    WA->>WA: go w.run() (新 goroutine)
+
+    Handler->>WA: write(key, data, ...)
+    WA->>DB: PutPRWithIndex(...)
+    DB-->>WA: PANIC! 再次发生
+    WA->>WA: defer recover() 捕获 panic
+    Note over WA: restarts=1 < 3 → 重启
+    WA->>WA: restarts++ → restarts=2
+    WA->>WA: go w.run()
+
+    Handler->>WA: write(key, data, ...)
+    WA->>DB: PutPRWithIndex(...)
+    DB-->>WA: PANIC! 第三次
+    WA->>WA: defer recover() 捕获 panic
+    Note over WA: restarts=2 < 3 → 重启
+    WA->>WA: restarts++ → restarts=3
+    WA->>WA: go w.run()
+
+    Handler->>WA: write(key, data, ...)
+    WA->>DB: PutPRWithIndex(...)
+    DB-->>WA: PANIC! 第四次
+    WA->>WA: defer recover() 捕获 panic
+    Note over WA: restarts=3 >= 3 → 不再重启
+    Note over WA: Writer Actor 永久停止
+    WA-->>Handler: 请求无响应
+    Note over Handler: write() 返回 error<br/>"writer actor stopped"
+```
+
+内层 panic 恢复机制——单个写入请求的 panic 隔离：
+
+```mermaid
+sequenceDiagram
+    participant Handler as Worker Handler
+    participant WA as Writer Actor
+    participant DB as bbolt
+
+    Handler->>WA: write(key1, data1, ...)
+    WA->>DB: PutPRWithIndex(key1)
+    DB-->>WA: PANIC!
+    WA->>WA: 内层 defer recover()<br/>捕获单个请求 panic
+    WA-->>Handler: result <- error("write panic: ...")
+    Note over WA: 主循环继续运行
+
+    Handler->>WA: write(key2, data2, ...)
+    WA->>DB: PutPRWithIndex(key2)
+    DB-->>WA: 成功
+    WA-->>Handler: result <- nil
+    Note over WA: 后续请求不受影响
+```
+
+关键设计决策：
+1. **3 次上限**：避免无限重启消耗资源；如果连续 3 次崩溃，说明存在根本性问题（如 bbolt 文件损坏），需要人工介入
+2. **新 goroutine 重启**：使用 `go w.run()` 而不是直接在 recover 中递归调用，防止栈溢出
+3. **内层隔离**：每个 `PutPRWithIndex` 单独捕获 panic 并通过 `req.result` 返回错误，单个写入崩溃不会污染整个 channel
+4. **写操作不会丢失**：channel 中的未处理请求在旧 goroutine 停止后仍然存在，新 goroutine 会继续处理
+
+### 3.6 完整事件处理链路
 
 ```mermaid
 flowchart LR
@@ -769,7 +1023,49 @@ flowchart TD
 | `/recheck` | cmdRecheck | 调用 `queue.CheckQueue()` 重新检查所有队列项 | 读取权限 | `Queue recheck triggered by @user via comment.` |
 | `/help` | — | 列出所有可用命令 | — | `Available commands: /approve, /close, /reopen, /merge, /spam, /rebase, /cherry-pick, /queue, /recheck, /help` |
 
-### 4.3 回复机制
+### 4.3 命令详细说明
+
+#### `/approve` — 批准 PR
+
+`cmdApprove` 函数接收 PR 和评论者信息，调用 `client.ApprovePR()` 通过平台 API 对 PR 给予审批。审批成功后，PR 状态在平台上变更为"已批准"，同时 Asika 的 `handlePRApproved` 流程会自动触发——将 PR 加入合并队列等待自动合并。此命令适用于 Code Review 场景，审核者在阅读代码后直接在评论区输入 `/approve` 即可完成审批，无需离开 PR 页面。如果平台 API 调用失败（如权限不足、PR 已关闭），函数会返回包含错误详情的回复消息。
+
+#### `/close` — 关闭 PR
+
+`cmdClose` 调用 `client.ClosePR()` 在平台上关闭 PR。适用于以下场景：PR 内容不符合要求、重复提交需要关闭、作者撤回变更等。关闭后的 PR 会触发 `handlePRClosed` 事件，将 PR 状态更新为 `closed` 并写入 bbolt。如果 PR 已经在合并队列中，它不会被自动移除——管理员需要手动从队列中删除。注意：已关闭的 PR 可以通过 `/reopen` 命令重新打开。
+
+#### `/reopen` — 重新打开 PR
+
+`cmdReopen` 调用 `client.ReopenPR()` 将已关闭的 PR 重新打开为活跃状态。典型使用场景：误关闭后的恢复、垃圾标记纠正、关闭后问题已解决需要继续评审。重新打开后 PR 的状态变为 `open`，如果之前被标记为垃圾（SpamFlag），`handlePRReopened` 事件处理器会自动清除垃圾标记并重新触发跨平台同步（SyncOnMerge）。重新打开的 PR 会重新进入正常的审批和合并流程。
+
+#### `/merge` — 合并 PR
+
+`cmdMerge` 先通过 `client.GetDefaultMergeMethod()` 查询仓库的默认合并方法（merge merge/squash/rebase），然后调用 `client.MergePR()` 执行合并操作。此命令提供手动合并的快捷方式，适用于：紧急修复需要立即合入、配置的自动合并条件尚未满足但需要手动干预、Hotfix 分支的直接合并。合并前建议确认 CI 状态和审批情况。合并成功后 PR 状态变更为 `merged`，触发 `handlePRMerged` 的后续流程（同步、通知等）。
+
+#### `/spam` — 标记垃圾 PR
+
+`cmdSpam` 是管理员工具，执行两步操作：首先调用 `spamDetector.HandleSpam()` 记录垃圾信息（作者频率计数、关键词匹配），然后调用 `client.ClosePR()` 关闭远程 PR。适用于：营销推广 PR、垃圾内容提交、恶意代码注入尝试。被标记的 PR 的 `SpamFlag` 设置为 `true`，后续可以通过 `/reopen` 恢复。SpamDetector 的自动检测和手动 `/spam` 命令共用同一套垃圾处理机制。
+
+#### `/rebase` — 变基 PR
+
+`cmdRebase` 当前返回暂不支持的消息。计划中的实现将包含：获取 PR 分支和目标分支信息、在服务端克隆仓库执行 `git rebase`、将变基后的分支强制推送到源 PR。变基的目的是将 PR 分支更新到目标分支的最新状态，解决冲突并保持线性历史。此功能在 `FastForwardOnly` 模式下尤为重要——合并队列在合并前已经实现了自动变基，评论命令 `/rebase` 将为用户提供手动触发的入口。
+
+#### `/cherry-pick <branch>` — 精选提交
+
+`cmdCherryPick` 接受一个目标分支名作为参数，当前返回暂不支持的消息。计划中的实现：解析目标分支参数、获取 PR 的合并提交 SHA、在目标分支上执行 `git cherry-pick`、推送结果到远程仓库。此命令适用于：将修复从一个分支移植到另一个分支（如 hotfix 到 main）、跨版本发布管理、将特性从开发分支精选到发布分支。目标分支参数支持完整分支名（如 `release/v2.1`）。
+
+#### `/queue` — 加入合并队列
+
+`cmdQueue` 调用 `queue.AddToQueue(pr)` 将 PR 加入合并队列。队列项初始状态为 `waiting`，随后由 Queue Checker（每 30 秒执行）检查合并条件。适用于：审批流程自动触发队列操作未生效时的补充、PR 重新审批后的手动入队、跳过审批阶段直接进入队列的策略绕过。入队前提：PR 状态必须为 `open`、不能是 draft PR、不能已在队列中。入队后可以通过 `/recheck` 触发立即检查。
+
+#### `/recheck` — 重新检查队列
+
+`cmdRecheck` 调用 `queue.CheckQueue()` 强制触发一轮完整的队列检查，遍历所有 `waiting/checking/failed` 状态的队列项，重新评估合并条件。适用于：CI 状态更新后希望立即触发合并、网络故障恢复后重新检查、手动修复了合并冲突后重新评估。正常情况下 Queue Checker 每 30 秒自动执行一次，`/recheck` 提供即时触发的能力，无需等待下一个周期。
+
+#### `/help` — 帮助信息
+
+`/help` 命令返回当前所有可用命令的列表，帮助用户了解 Chat-Ops 支持的操作。命令列表硬编码在代码中，随着新增命令需要同步更新。回复格式为一行字符串，列出所有命令名称，通过空格分隔。未来计划支持按分类显示帮助（如合并操作、管理操作、查询操作等）和带详细说明的帮助信息。
+
+### 4.4 回复机制
 
 所有命令执行后，通过 `client.CommentPR()` 将结果以评论形式回复到 PR：
 
@@ -782,7 +1078,7 @@ if err := client.CommentPR(ctx, owner, repo, pr.PRNumber, reply); err != nil {
 
 回复统一以 `@作者名` 开头，确保评论者收到平台通知。
 
-### 4.4 Repo 解析链路
+### 4.5 Repo 解析链路
 
 ```
 pr.Platform (e.g. "github")
@@ -864,6 +1160,63 @@ seen[key] = true
 ```
 
 使用 `IssueID:PRID` 组合作为去重 key，防止同一个链接在同一条评论中被重复引用多次。
+
+### 5.6 Fixes/Closes/Resolves 正则解析详细流程
+
+正则表达式 `issueRefPattern` 的分解：
+
+```
+(?i)                     ← 不区分大小写
+(?:fixes|closes|resolves|references?)  ← 关键词组
+\s*                      ← 可选空格
+:?                       ← 可选冒号
+\s*                      ← 可选空格
+(?:([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+))?  ← 可选 owner/repo
+#(\d+)                   ← Issue 编号
+```
+
+```mermaid
+flowchart TD
+    A[PR 标题 + 正文] --> B[issueRefPattern.FindAllStringSubmatch]
+    B --> C[遍历所有匹配结果]
+    C --> D[提取关键词前缀]
+    D --> E{关键词类型}
+    E -->|fixes| F[linkType = fixes]
+    E -->|closes| G[linkType = closes]
+    E -->|resolves| H[linkType = resolves]
+    E -->|reference/refs/ref| I[linkType = related]
+    
+    F --> J{跨仓库引用?<br/>owner/repo 存在?}
+    G --> J
+    H --> J
+    I --> J
+    
+    J -->|是| K[IssueID = owner/repo#number]
+    J -->|否| L[IssueID = _/_#number]
+    
+    K --> M[去重 key = IssueID:PRID]
+    L --> M
+    M --> N{seen[key] 已存在?}
+    N -->|是| O[跳过 - 重复]
+    N -->|否| P[创建 IssuePRLink]
+    P --> Q[writer.writeIssueLink]
+    Q --> R[db.PutIssuePRLink]
+
+    style A fill:#3498db,color:#fff
+    style B fill:#e67e22,color:#fff
+    style P fill:#2ecc71,color:#fff
+```
+
+关键词标准化映射规则：
+
+| 输入关键词 | 标准化 LinkType | 说明 |
+|-----------|---------------|------|
+| `fixes`、`fixed`、`fix` | `fixes` | 表示 PR 修复了该 Issue |
+| `closes`、`closed`、`close` | `closes` | 表示 PR 关闭后该 Issue 也将关闭 |
+| `resolves`、`resolved`、`resolve` | `resolves` | 表示 PR 解决了该 Issue |
+| `references`、`reference`、`refs`、`ref` | `related` | 表示 PR 引用了该 Issue，不自动关闭 |
+
+跨仓库引用的特殊处理：当引用格式为 `owner/repo#123` 时，完整保留跨仓库 ID；当只写 `#123` 时，使用 `_/_` 作为 owner/repo 占位符，后续可以通过平台前缀补全。这种设计兼容了同仓库简写和跨仓库全写两种引用习惯。
 
 ---
 

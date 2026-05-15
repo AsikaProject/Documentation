@@ -1023,4 +1023,417 @@ flowchart TD
     G --> K{超过重试次数?}
     K -->|是| L[标记为永久失败]
     L --> M[通知管理员]
+
+---
+
+## 12. GitHub 审批与合并流程
+
+### 12.1 完整审批合并流程
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant API as Asika API
+    participant GH as GitHub API
+    participant DB
+
+    User->>API: 审批 PR #42
+    API->>GH: PullRequests.CreateReview(APPROVE)
+    GH-->>API: Review 创建成功
+    API->>DB: AppendAuditLog("PR #42 approved by user")
+    API->>GH: GetApprovals 拉取当前审批列表
+    GH-->>API: ["alice", "bob"]
+    API->>API: 检查合并条件(审批数≥required, CI=success)
+    alt 条件满足
+        API->>GH: MergePR("merge")
+        GH-->>API: Merged=true
+        API->>DB: 更新 PR 状态为 merged
+    else 条件不满足
+        API-->>User: 等待更多审批/CI 通过
+    end
+    API-->>User: 操作结果
+```
+
+### 12.2 Webhook 验证双算法降级
+
+GitHubClient.VerifyWebhookSignature 在 `github.go:366-386` 实现双算法验证：
+
+```mermaid
+flowchart TD
+    WH["收到 GitHub Webhook POST"] --> SECRET{"webhookSecret 已配置\n&& signature 非空？"}
+    SECRET -->|"否"| REJECT["❌ 拒绝: 未配置"]
+    SECRET -->|"是"| PREFIX{"signature 前缀？"}
+    PREFIX -->|"sha256="| SHA256["HMAC-SHA256\nhex(sha256(secret, body))"]
+    SHA256 --> CMP256["对比 sha256=hex"]
+    CMP256 --> MATCH256{"匹配？"}
+    MATCH256 -->|"是"| PASS["✅ 通过"]
+    MATCH256 -->|"否"| REJECT
+    PREFIX -->|"sha1="| SHA1["HMAC-SHA1\nhex(sha1(secret, body))"]
+    SHA1 --> CMP1["对比 sha1=hex"]
+    CMP1 --> MATCH1{"匹配？"}
+    MATCH1 -->|"是"| PASS
+    MATCH1 -->|"否"| REJECT
+    PREFIX -->|"其他"| REJECT
+```
+
+## 13. GitLab MR 事件处理
+
+### 13.1 GitLab Webhook 事件路由
+
+```mermaid
+flowchart TD
+    WH["收到 GitLab Webhook"] --> HEADER{"X-GitLab-Event"}
+    HEADER -->|"Merge Request Hook"| MR["解析 MR 事件对象"]
+    HEADER -->|"Note Hook"| NOTE["解析评论事件"]
+    HEADER -->|"Pipeline Hook"| PIPELINE["解析 CI/流水线事件"]
+
+    MR --> ACTION{"ObjectAttributes.action"}
+    ACTION -->|"open"| NEW_MR["创建 MR 记录\nListPRs 拉取详情"]
+    ACTION -->|"update"| UPDATE_MR["同步 MR 变更\n检查 SourceBranch/Title/Labels"]
+    ACTION -->|"merge"| MERGED["标记 merged 状态"]
+    ACTION -->|"close"| CLOSED["标记 closed 状态"]
+    ACTION -->|"reopen"| REOPEN["重新 open"]
+
+    NOTE --> NTYPE{"NoteableType"}
+    NTYPE -->|"MergeRequest"| N_MR["解析 MR 评论\n检查是否包含指令"]
+    NTYPE -->|"Commit"| N_C["解析 Commit 评论"]
+
+    PIPELINE --> PSTATUS{"ObjectAttributes.status"}
+    PSTATUS -->|"success"| CI_OK["更新 CI=success\n触发合并检查"]
+    PSTATUS -->|"failed"| CI_FAIL["更新 CI=failure"]
+    PSTATUS -->|"pending/running"| CI_PEND["更新 CI=pending"]
+
+    UPDATE_MR --> PERSIST["持久化到本地 DB"]
+    NEW_MR --> PERSIST
+    MERGED --> PERSIST
+    CLOSED --> PERSIST
+    REOPEN --> PERSIST
+    N_MR --> PERSIST
+    N_C --> PERSIST
+    CI_OK --> PERSIST
+    CI_FAIL --> PERSIST
+    CI_PEND --> PERSIST
+```
+
+### 13.2 GitLab 状态转换
+
+GitLab MR 的状态转换与 Asika 内部状态的映射关系：
+
+| GitLab API 状态 | gitLabState 输出 | 对应 Action |
+|-----------------|-----------------|-------------|
+| `"opened"` | `"open"` | open / reopen |
+| `"merged"` | `"merged"` | merge |
+| `"closed"` | `"closed"` | close |
+| `"reopened"` | `"open"` | reopen |
+
+## 14. Gitea/Forgejo/Codeberg 共用客户端架构
+
+### 14.1 三层工厂模式
+
+```mermaid
+graph TB
+    subgraph "工厂函数层"
+        NG["NewGiteaClient(baseURL, token, secret)"]
+        NF["NewForgejoClient\n= NG(baseURL, token, secret)"]
+        NC["NewCodebergClient\n= NF(\"https://codeberg.org\", token, secret)"]
+    end
+
+    subgraph "实例层"
+        GC["GiteaClient {\n  client *gitea.Client\n  token string\n  baseURL string\n  webhookSecret string\n}"]
+    end
+
+    subgraph "SDK 层"
+        SDK["code.gitea.io/sdk/gitea"]
+    end
+
+    subgraph "平台路由"
+        GITEA["Gitea\n用户配 baseURL"]
+        FORGEJO["Forgejo\n用户配 baseURL"]
+        CODEBERG["Codeberg\n固定 https://codeberg.org"]
+    end
+
+    NG -->|"gitea.NewClient(baseURL, SetToken)"| GC
+    NF -->|"直接委托"| NG
+    NC -->|"委托"| NF
+    GC -->|"封装"| SDK
+    NG -.-> GITEA
+    NF -.-> FORGEJO
+    NC -.-> CODEBERG
+```
+
+架构决策要点：
+
+1. **零代码重复**: Forgejo 和 Codeberg 不新增 `.go` 文件，不新增结构体，所有逻辑复用 GiteaClient
+2. **工厂函数隔离**: 三个构造函数提供不同的默认行为，但返回相同的 `*GiteaClient` 类型
+3. **运行时类型一致**: 调用方无需区分三个平台，统一使用 `PlatformClient` 接口
+4. **`NewForgejoClient` 别名证**: Forgejo API 与 Gitea 的兼容性通过简单委托验证
+5. **`nil` 保护**: NewGiteaClient 在 SDK 创建失败时返回 nil，调用方需 `if client == nil { disable }`
+
+### 14.2 SDK 版本兼容性
+
+Gitea SDK `code.gitea.io/sdk/gitea` 的版本限制：
+
+| 功能 | SDK 版本要求 | 当前实现状态 |
+|------|-------------|-------------|
+| GetPullRequest | v0.13+ | ✅ 可用 |
+| ListPullRequests | v0.12+ | ✅ 可用 |
+| CreatePullReview | v0.13+ | ✅ 可用 |
+| GetPullRequestCommits | v0.14+ | ❌ 不可用(sdk v0.13.2) |
+| GetPullRequestDiff | v0.12+ | ✅ 可用(原始 diff 解析) |
+| GetCombinedStatus | v0.13+ | ✅ 可用 |
+
+## 15. Bitbucket 纯 HTTP 实现特点
+
+### 15.1 类型断言模式
+
+go-bitbucket SDK 的 API 设计以 `interface{}` 返回为主，`BitbucketClient` 必须通过嵌套类型断言解析数据：
+
+```go
+// 嵌套三层断言提取分支名
+if src, ok := m["source"].(map[string]interface{}); ok {
+    if branch, ok := src["branch"].(map[string]interface{}); ok {
+        if name, ok := branch["name"].(string); ok {
+            record.BranchInfo.HeadBranch = name
+        }
+    }
+}
+```
+
+这种模式缺少编译时类型安全，运行时若 API 响应结构变化会导致静默失败。
+
+### 15.2 直接 HTTP 调用点
+
+go-bitbucket SDK 未封装的功能通过 `c.client.HttpClient.Do(req)` 直接调用 REST API：
+
+| 方法 | HTTP 方法 | 端点 | Token 传递 |
+|------|-----------|------|-----------|
+| RevertPR | POST | `/2.0/repositories/{owner}/{repo}/pullrequests/{number}/revert` | Bearer |
+| GetPRBody | GET | `/2.0/repositories/{owner}/{repo}/pullrequests/{number}` | Bearer |
+| GetFileContent | GET | `/2.0/repositories/{owner}/{repo}/src/HEAD/{path}` | Bearer |
+
+### 15.3 平台限制汇总
+
+| 限制 | 原因 | 应对策略 |
+|------|------|----------|
+| 无 Reopen API | Bitbucket API 不支持 | 返回明确错误 `"bitbucket does not support reopening PRs"` |
+| 无 Label API | Bitbucket 无标签系统 | AddLabel/RemoveLabel 返回错误，CreateLabel 静默 no-op |
+| Close 映射为 Decline | Bitbucket 用 decline 概念 | 调用 Decline API，不影响主线流程 |
+| Pipelines 返回 map | SDK 未封装 Pipeline 类型 | 手动 map 遍历 + 类型断言 |
+| 合并策略固定 | 项目级别统一配置 | `HasMultipleMergeMethods` 返回 false |
+| 分页手动解析 | SDK 未封装分页光标 | 从 response map 提取 `values` 数组 |
+
+## 16. Gerrit Change-Id 系统与 Code-Review 流程
+
+### 16.1 Change-Id 生命周期
+
+Gerrit 的 Change-Id 是 Git commit footer 中的唯一标识符，格式为 `Change-Id: Ixxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`。GerritClient 通过 `{owner}~{number}` 格式构造 Gerrit 的 change ID 调用 API：
+
+```
+changeID = fmt.Sprintf("%s~%d", project, number)  // "myproject~42"
+```
+
+### 16.2 Code-Review 标签审批流程
+
+```mermaid
+flowchart LR
+    subgraph 提交流程
+        GIT_PUSH["git push\n(commit 含 Change-Id footer)"] --> GER_NEW["Gerrit 创建 Change\n分配编号 + 状态 NEW"]
+    end
+
+    subgraph 标签赋值
+        GER_NEW --> CR_P1["SetReview\nCode-Review: +1\n（Looks Good）"]
+        GER_NEW --> CR_M1["SetReview\nCode-Review: -1\n（Needs Fix）"]
+        CR_P1 --> CR_P2["SetReview\nCode-Review: +2\n（Approved）"]
+        CR_M1 --> FIX_PUSH["修复后 git push"]
+        FIX_PUSH --> CR_P1
+        CR_P2 --> CI_OK{"Verified\n标签通过？"}
+        CI_OK -->|"Verified: +1"| SUBMIT["SubmitChange\n提交合并"]
+        CI_OK -->|"Verified: -1"| WAIT_CI["等待 CI 修复"]
+        WAIT_CI --> FIX_PUSH
+        GER_NEW --> ABANDON["AbandonChange\n放弃评审"]
+    end
+
+    subgraph 结果
+        SUBMIT --> MERGED["状态 MERGED"]
+        ABANDON --> ABANDONED["状态 ABANDONED"]
+    end
+```
+
+### 16.3 标签值映射
+
+| 标签名 | 值 | gerritStatusToState 输出 | 含义 |
+|--------|-----|-------------------------|------|
+| Code-Review | +2 | `"Code-Review+2"` | 审批通过 |
+| Code-Review | +1 | `"Code-Review+1"` | 基本认可 |
+| Code-Review | -1 | `"Code-Review-1"` | 需要修改 |
+| Code-Review | -2 | `"Code-Review-2"` | 否决 |
+| Verified | +1 | — | CI 通过 |
+| Verified | -1 | — | CI 失败 |
+
+### 16.4 Gerrit 操作与 SDK 方法映射
+
+GerritClient 的每个 `PlatformClient` 方法都映射到 `andygrunwald/go-gerrit` 的具体 SDK 调用：
+
+| 方法 | go-gerrit API | 参数说明 |
+|------|-------------|----------|
+| GetPR | `Changes.GetChangeDetail(id, {LABELS, DETAILED_ACCOUNTS})` | 需要额外字段 |
+| ListPRs | `Changes.QueryChanges({query: "project:proj+status:open"})` | Gerrit Query 语法 |
+| ApprovePR | `Changes.SetReview(id, "current", {Code-Review: 2})` | +2 审批 |
+| MergePR | `Changes.SubmitChange(id)` | 按 project.config submit type |
+| ClosePR | `Changes.AbandonChange(id)` | 放弃评审 |
+| ReopenPR | `Changes.RestoreChange(id)` | 恢复放弃的 Change |
+| CommentPR | `Changes.SetReview(id, "current", {Message: body})` | 评论 |
+| RevertPR | `Changes.RevertChange(id)` | 创建 revert Change |
+
+---
+
+## 17. 合并方法检测完整流程
+
+`CheckMergeMethods` 在 `merge_checker.go:15-29` 实现启动时合并方法的一致性验证。它遍历所有 RepoGroup 的所有已配置平台，逐一检查合并方法配置。
+
+### 17.1 检测范围
+
+每个 RepoGroup 最多检查 7 个平台：
+
+| 序号 | 平台 | 检查条件 | 客户端类型 |
+|------|------|---------|-----------|
+| 1 | GitHub | `repo.GitHub != "" && clients[PlatformGitHub] != nil` | GitHubClient |
+| 2 | GitLab | `repo.GitLab != "" && clients[PlatformGitLab] != nil` | GitLabClient |
+| 3 | Gitea | `repo.Gitea != "" && clients[PlatformGitea] != nil` | GiteaClient |
+| 4 | Forgejo | `repo.Forgejo != "" && clients[PlatformForgejo] != nil` | GiteaClient |
+| 5 | Codeberg | `repo.Codeberg != "" && clients[PlatformCodeberg] != nil` | GiteaClient |
+| 6 | Bitbucket | `repo.Bitbucket != "" && clients[PlatformBitbucket] != nil` | BitbucketClient |
+| 7 | Gerrit | `repo.Gerrit != "" && clients[PlatformGerrit] != nil` | GerritClient |
+
+### 17.2 多合并方法检测算法
+
+```mermaid
+flowchart TD
+    START["CheckMergeMethods(cfg, clients)"] --> GROUPS["config.GetRepoGroups(cfg)"]
+    GROUPS --> REPO_LOOP["遍历每个 RepoGroup"]
+
+    REPO_LOOP --> PLATFORM_CHECK{"该平台有配置\n&& 客户端存在？"}
+    PLATFORM_CHECK -->|"否"| NEXT_PLATFORM["跳过 → 检查下一平台"]
+    PLATFORM_CHECK -->|"是"| PARSE_REPO["SplitN(repo, \"/\" , 2)\nowner, name"]
+
+    PARSE_REPO --> HAS_MULTI["client.HasMultipleMergeMethods\n(ctx, owner, name)"]
+    HAS_MULTI --> MULTI_RES{"hasMultiple？"}
+    MULTI_RES -->|"否"| NEXT_PLATFORM
+    MULTI_RES -->|"是"| GET_DEF["client.GetDefaultMergeMethod\n(ctx, owner, name)"]
+    GET_DEF --> DEF_OK{"err == nil && method != ''？"}
+    DEF_OK -->|"否"| ERR_RET["返回 error → ExitOnCheckFailed"]
+    DEF_OK -->|"是"| LOG_INFO["slog.Info: 记录默认合并方式"]
+    LOG_INFO --> NEXT_PLATFORM
+
+    NEXT_PLATFORM --> REPO_END{"所有平台\n检查完毕？"}
+    REPO_END -->|"否"| PLATFORM_CHECK
+    REPO_END -->|"是"| EXIT_CHECK["ExitOnCheckFailed(err)"]
+    EXIT_CHECK --> FATAL{"err != nil？"}
+    FATAL -->|"是"| EXIT_PROG["os.Exit(1)\n启动终止"]
+    FATAL -->|"否"| PASS["✅ 通过\n继续启动"]
+```
+
+### 17.3 各平台合并方法判据
+
+| 平台 | HasMultipleMergeMethods 判据 | GetDefaultMergeMethod 优先级 |
+|------|------------------------------|-----------------------------|
+| GitHub | `AllowMergeCommit + AllowSquashMerge + AllowRebaseMerge` > 1 | squash > merge > rebase |
+| GitLab | 固定 false（项目级别统一配置） | 读取 `p.MergeMethod` |
+| Gitea | `AllowMerge + AllowSquash + AllowRebase + AllowRebaseMerge` > 1 | squash > merge > rebase |
+| Forgejo | 同 Gitea | 同 Gitea |
+| Codeberg | 同 Gitea | 同 Gitea |
+| Bitbucket | 固定 false | 固定 "merge" |
+| Gerrit | 固定 false（submit type 在 project.config 中） | 固定 "merge" |
+
+---
+
+## 18. 各平台分页实现对比
+
+### 18.1 GitHub/GitLab 的 SDK 内置分页
+
+两者均使用 `resp.NextPage` 自动翻页：
+
+```go
+// GitHub 分页
+opts.Page = resp.NextPage
+// GitLab 分页
+opts.Page = resp.NextPage
+```
+
+### 18.2 Gitea 的手动分页
+
+由于 Gitea SDK 不支持内置分页令牌，使用 `Page++` 和 `len(results) < PageSize` 判断：
+
+```go
+opts := gitea.ListPullRequestsOptions{
+    State:       gitea.StateType(state),
+    ListOptions: gitea.ListOptions{Page: 1, PageSize: 100},
+}
+for {
+    prs, _, err := c.client.ListRepoPullRequests(owner, repo, opts)
+    if len(prs) == 0 {
+        break
+    }
+    // 处理 prs
+    if len(prs) < 100 {
+        break  // 返回数 < PageSize 则已到最后一页
+    }
+    opts.Page++
+}
+```
+
+### 18.3 Bitbucket 的 map 解析分页
+
+```go
+result, err := c.client.Repositories.PullRequests.List(opts)
+m, ok := result.(map[string]interface{})
+values, ok := m["values"].([]interface{})
+// values 即为当前页的 PR 列表
+```
+
+### 18.4 Gerrit 的 Limit 限制
+
+Gerrit 使用 `QueryChanges` 的 `Limit` 参数控制单次返回量，不支持分页光标：
+
+```go
+opt := &gerrit.QueryChangeOptions{}
+opt.Query = []string{query}
+opt.Limit = 100
+changes, _, err := c.client.Changes.QueryChanges(ctx, opt)
+```
+
+---
+
+## 19. Webhook 签名验证详细对比
+
+### 19.1 签名算法实现
+
+| 平台 | 签名头部 | 算法 | 密钥存储 | 实现特点 |
+|------|---------|------|---------|----------|
+| GitHub | `X-Hub-Signature-256` (首选)<br>`X-Hub-Signature` (兼容) | HMAC-SHA256<br>HMAC-SHA1 | `webhookSecret` | 双算法降级，优先 SHA256 |
+| GitLab | `X-Hub-Signature-256` | HMAC-SHA256 | `webhookSecret` | 支持直接密钥对比(X-GitLab-Token) |
+| Gitea | `X-Hub-Signature` | HMAC-SHA256 | `webhookSecret` | 标准 HMAC-SHA256 |
+| Bitbucket | `X-Hub-Signature` | HMAC-SHA256 | `webhookSecret` | 使用 `sha256=` 前缀 |
+| Gerrit | 自定义头部 | 直接 HMAC 对比 | `webhookSecret` | 非哈希对比，慢速相等 |
+
+### 19.2 安全性分析
+
+```mermaid
+graph TB
+    subgraph "安全级别"
+        HIGH["高: HMAC-SHA256<br>GitHub/GitLab/Gitea/Bitbucket"]
+        MED["中: HMAC-SHA1<br>GitHub 兼容模式"]
+        LOW["低: 直接密钥对比<br>Gerrit"]
+    end
+
+    subgraph "密钥管理"
+        CONFIG["webhookSecret 从配置读取"]
+        EMPTY["空密钥 → 全部拒绝"]
+    end
+
+    HIGH --> CONFIG
+    MED --> CONFIG
+    LOW --> CONFIG
+    CONFIG --> EMPTY
+```
 ```
